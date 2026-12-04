@@ -45,7 +45,11 @@ dev = [
   "pytest-cov",
   "pytest-asyncio",
   "fabio",
-  "tiled[server]>=0.2.8"
+  "tiled[server]>=0.2.8",
+  # opentelemetry-api 1.46 made get_logger() args keyword-only; FastAPI's
+  # telemetry still passes them positionally (TypeError on every request).
+  # Drop this cap once FastAPI supports 1.46.
+  "opentelemetry-api<1.46",
 ]
 
 [project.urls]
