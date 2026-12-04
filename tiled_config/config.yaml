@@ -1,21 +1,12 @@
 authentication:
     providers:
-    # - provider: local
-    #   authenticator: tiled.authenticators:DictionaryAuthenticator
-    #   args:
-    #     users_to_passwords:
-    #       alice: ${ALICE_PASSWORD}
-    #       bob: ${BOB_PASSWORD}
-    #     confirmation_message: "You have logged in as {id}."
-
-    - provider: keycloak_oidc
-      authenticator: tiled.authenticators:OIDCAuthenticator
+    - provider: local
+      authenticator: tiled.authenticators:DictionaryAuthenticator
       args:
-        audience: account
-        client_id: ${OAUTH2_CLIENT_ID}
-        client_secret: ${OAUTH2_CLIENT_SECRET}
-        well_known_uri: "https://${KEYCLOAK_FQDN}/realms/${KEYCLOAK_REALM}/.well-known/openid-configuration"
-        confirmation_message: "You have logged in with OIDC as {id}."
+        users_to_passwords:
+          alice: ${ALICE_PASSWORD}
+          bob: ${BOB_PASSWORD}
+        confirmation_message: "You have logged in as {id}."
 
     tiled_admins:
       - provider: local
@@ -25,7 +16,7 @@ authentication:
 access_control:
   access_policy: "tiled.access_control.access_policies:TagBasedAccessPolicy"
   args:
-    provider: "keycloak_oidc"
+    provider: "local"
     scopes:
     - "read:metadata"
     - "read:data"

@@ -134,6 +134,13 @@ docker run -p 8000:8000 -v /path/to/data:/data splash_tiled
   the catalog on a schedule (see [TAGS.md](TAGS.md))
 - `access-ctl`: the `access` CLI, run on demand (`profiles: [access]`)
 
+The `tiled` service reads the passwords for its local users (`alice`, an
+admin, and `bob`) from `.env`. Create it from the template and set them:
+
+```bash
+cp .env.example .env
+```
+
 Start the server and the sync worker:
 
 ```bash

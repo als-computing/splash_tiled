@@ -27,31 +27,31 @@ services:
       - ./tiled_config/config.yaml:/tiled_deploy/config/config.yaml:ro
     restart: unless-stopped
 
-  access-worker:
-    build:
-      context: .
-      dockerfile: Containerfile
-      security_opt:
-        - label=disable
-    userns_mode: keep-id
-    user: "${UID:-1000}:${GID:-1000}"
-    security_opt:
-      - label=disable
-    command:
-      - bash
-      - /app/scripts/sync_loop.sh
-    environment:
-      SYNC_CRON: "*/5 * * * *"
-      BEAMLINES: "12.3.2,9.3.2,7.0.2"
-      USER_OFFICE_DB: /app/data/user_office.db
-      TILED_CATALOG_URI: /app/data/catalog.db
-      GENERATED_TAGS_YAML: /app/data/tag_definitions.generated.yml
-      TAGS_TEMPLATE: /app/src/splash_tiled/access_control/tag_definitions_stub.yaml
-    volumes:
-      - ./data:/app/data:rw,Z
-    depends_on:
-      - tiled
-    restart: unless-stopped
+  # access-worker:
+  #   build:
+  #     context: .
+  #     dockerfile: Containerfile
+  #     security_opt:
+  #       - label=disable
+  #   userns_mode: keep-id
+  #   user: "${UID:-1000}:${GID:-1000}"
+  #   security_opt:
+  #     - label=disable
+  #   command:
+  #     - bash
+  #     - /app/scripts/sync_loop.sh
+  #   environment:
+  #     SYNC_CRON: "*/5 * * * *"
+  #     BEAMLINES: "12.3.2,9.3.2,7.0.2"
+  #     USER_OFFICE_DB: /app/data/user_office.db
+  #     TILED_CATALOG_URI: /app/data/catalog.db
+  #     GENERATED_TAGS_YAML: /app/data/tag_definitions.generated.yml
+  #     TAGS_TEMPLATE: /app/src/splash_tiled/access_control/tag_definitions_stub.yaml
+  #   volumes:
+  #     - ./data:/app/data:rw,Z
+  #   depends_on:
+  #     - tiled
+  #   restart: unless-stopped
 
   access-ctl:
     build:
