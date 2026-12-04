@@ -1,4 +1,23 @@
+x-catalog-uri: &catalog-uri "postgresql://${POSTGRES_USER:-tiled}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-catalog}"
+
 services:
+  postgres:
+    image: docker.io/library/postgres:17
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-tiled}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-catalog}
+    ports:
+      - "127.0.0.1:5432:5432"  # host access for update-tiled / psql; localhost only
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
   tiled:
     build:
       context: .
@@ -8,6 +27,11 @@ services:
     userns_mode: keep-id
     env_file:
       - .env
+    environment:
+      TILED_CATALOG_URI: *catalog-uri
+    depends_on:
+      postgres:
+        condition: service_healthy
     user: "${UID:-1000}:${GID:-1000}"
     security_opt:  #  for podman on SELinux systems, may be ignored in other environments
       - label=disable
@@ -27,31 +51,31 @@ services:
       - ./tiled_config/config.yaml:/tiled_deploy/config/config.yaml:ro
     restart: unless-stopped
 
-  access-worker:
-    build:
-      context: .
-      dockerfile: Containerfile
-      security_opt:
-        - label=disable
-    userns_mode: keep-id
-    user: "${UID:-1000}:${GID:-1000}"
-    security_opt:
-      - label=disable
-    command:
-      - bash
-      - /app/scripts/sync_loop.sh
-    environment:
-      SYNC_CRON: "*/5 * * * *"
-      BEAMLINES: "12.3.2,9.3.2,7.0.2"
-      ESAF_DB_PATH: /app/data/esafs.db
-      COMPILED_TAGS_DB: /app/data/compiled_tags.db
-      GENERATED_TAGS_YAML: /app/data/tag_definitions.generated.yml
-      TAGS_TEMPLATE: /app/src/splash_tiled/access_control/tag_definitions_stub.yaml
-    volumes:
-      - ./data:/app/data:rw,Z
-    depends_on:
-      - tiled
-    restart: unless-stopped
+  # access-worker:
+  #   build:
+  #     context: .
+  #     dockerfile: Containerfile
+  #     security_opt:
+  #       - label=disable
+  #   userns_mode: keep-id
+  #   user: "${UID:-1000}:${GID:-1000}"
+  #   security_opt:
+  #     - label=disable
+  #   command:
+  #     - bash
+  #     - /app/scripts/sync_loop.sh
+  #   environment:
+  #     SYNC_CRON: "*/5 * * * *"
+  #     BEAMLINES: "12.3.2,9.3.2,7.0.2"
+  #     USER_OFFICE_DB: /app/data/user_office.db
+  #     TILED_CATALOG_URI: *catalog-uri
+  #     TAGS_TEMPLATE: /app/src/splash_tiled/access_control/tag_definitions_stub.yaml
+  #   volumes:
+  #     - ./data:/app/data:rw,Z
+  #   depends_on:
+  #     - tiled
+  #     - postgres
+  #   restart: unless-stopped
 
   access-ctl:
     build:
@@ -64,6 +88,11 @@ services:
     security_opt:
       - label=disable
     entrypoint: ["access"]
+    environment:
+      TILED_CATALOG_URI: *catalog-uri
+    depends_on:
+      postgres:
+        condition: service_healthy
     volumes:
       - ./tags:/app/tags:rw,Z
       - ./data:/app/data:rw,Z
@@ -97,3 +126,6 @@ services:
   #     ALICE_PASSWORD: ${ALICE_PASSWORD}
   #     COMPILED_TAGS_DB: /app/data/compiled_tags.db
   #   restart: "no"
+
+volumes:
+  postgres-data:

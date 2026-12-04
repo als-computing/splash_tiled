@@ -45,7 +45,11 @@ dev = [
   "pytest-cov",
   "pytest-asyncio",
   "fabio",
-  "tiled[server]>=0.2.8"
+  "tiled[server]>=0.2.8",
+  # opentelemetry-api 1.46 made get_logger() args keyword-only; FastAPI's
+  # telemetry still passes them positionally (TypeError on every request).
+  # Drop this cap once FastAPI supports 1.46.
+  "opentelemetry-api<1.46",
 ]
 
 [project.urls]
@@ -55,7 +59,7 @@ Documentation = "https://github.com/als-lbl/splash_tiled#readme"
 
 [project.scripts]
 als-hub = "splash_tiled.access_control.user_office:main"
-compile-tags = "splash_tiled.access_control.tiled_tags:main"
+update-tiled = "splash_tiled.access_control.update_tiled:main"
 access-query = "splash_tiled.access_control.inspect:main"
 access = "splash_tiled.access_control.cli:main"
 

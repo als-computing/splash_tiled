@@ -189,3 +189,6 @@ ehthumbs.db
 tag_definitions.generated.yml
 data/
 tags/
+
+# graphify knowledge graph (generated)
+graphify-out/

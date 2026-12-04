@@ -1,8 +1,31 @@
 # Access Control: Tags
 
 This package implements tag-based access control for the Tiled catalog. Access to
-nodes (arrays, containers) is governed by **tags** that are compiled into a SQLite
-database and loaded by Tiled at startup.
+nodes (arrays, containers) is governed by **tags**. Tag definitions are generated
+from ALS User Office data and compiled directly into the Tiled **catalog
+database** (Tiled ≥ 0.2.23), where `TagBasedAccessPolicy` reads them at request
+time. There is no separate compiled-tags database.
+
+---
+
+## Pipeline
+
+```
+User Office APIs ──fetch──▶ user_office.db ──update──▶ Tiled catalog DB
+ (ESAFs, proposals,          (SQLite)        │          (access_tags,
+  beamline staff)                            │           access_grants, ...)
+                                             ▼
+               tag_definitions_stub.yaml + generated tags
+               (built in memory; optionally dumped to YAML)
+```
+
+1. **fetch** pulls ESAFs, proposals and beamline staff into `user_office.db`.
+2. **update** generates tag definitions from `user_office.db` plus the static
+   template, resolves every group to ORCIDs, and upserts the result into the
+   catalog's access tag tables in a single transaction.
+
+Both steps are implemented in
+[`update_tiled.py`](src/splash_tiled/access_control/update_tiled.py).
 
 ---
 
@@ -10,23 +33,23 @@ database and loaded by Tiled at startup.
 
 ### Role
 
-A named set of Tiled scopes. Two roles are defined in
+A named set of Tiled scopes, defined in
 [`tag_definitions_stub.yaml`](src/splash_tiled/access_control/tag_definitions_stub.yaml):
 
 | Role | Scopes |
 |---|---|
 | `facility_user` | `read:data`, `read:metadata` |
-| `facility_admin` | read + write + delete + create + register |
+| `data_contributor` | read + `write:data`, `write:metadata`, `create:node` |
+| `facility_admin` | read + write + `delete:node`, `delete:revision`, `create:node`, `register` |
 
 ### Tag
 
-A named group of principals (users or ORCID groups) and the role they hold within
-that tag. A node in the catalog is tagged by attaching one or more tag names to it;
-only principals that are members of those tags can access the node.
+A named set of principals (users, or groups resolved to users) and the role each
+holds. A node is tagged by attaching one or more tag names to its access blob; a
+principal's scopes on the node are the union of their scopes across its tags.
 
 ```yaml
-# Example: everyone in the SB-01482-001 ESAF group gets read access
-SB-01482-001:
+SB-01482-001-raw:
   groups:
     - name: SB-01482-001   # resolved to a list of ORCIDs at compile time
       role: facility_user
@@ -34,112 +57,140 @@ SB-01482-001:
 
 ### Auto-tag
 
-A list of additional tags that are automatically applied whenever a node is tagged
-with a given tag. If a node is tagged with `SB-01482-001`, Tiled also applies every
-tag listed under its `auto_tags`, without the data writer having to name them
-explicitly.
+`auto_tags` lists other tags whose grants are **merged into this tag at compile
+time**. Every principal of an auto-tag receives the scopes it holds in that
+auto-tag on any node carrying this tag. Nothing extra is attached to the node.
 
 ```yaml
-SB-01482-001:
+SB-01482-001-processed:
   auto_tags:
-    - name: data_admin       # data admins automatically see every ESAF node
-    - name: 12.3.2-staff     # beamline staff automatically see their own ESAFs
+    - name: data_admin       # data admins get their facility_admin scopes here
+    - name: 12.3.2-staff     # beamline staff get their scopes here
 ```
 
 ### Tag owner
 
-A set of principals that are allowed to *apply* a tag to a node. Defined in
-`tag_owners`. If omitted for a tag, only Tiled admins can apply it.
+Principals allowed to *apply* a tag to a node, defined under `tag_owners`. If a
+tag has no owners, only Tiled admins can apply it.
 
-### Compiled tags database
+### Removed tags
 
-`compiled_tags.db` — the output of the `tiled_tags compile` command. It
-resolves every group name to a concrete list of user identities (ORCIDs) and stores
-the results in a form that Tiled can query at request time. Tiled reloads this file
-automatically; no server restart is required after a recompile.
+Each update replaces the full set of tag definitions. A tag that disappears from
+the generated definitions is deleted from the catalog, unless it is still
+assigned to data: then Tiled keeps it, with every grant revoked, so the
+assignments survive. If the tag is regenerated later, its grants resume.
 
 ---
 
-## How tags are used for proposals, staff, and auto-tags
+## Generated tags
 
-### ESAF / proposal tags
+### ESAF tags
 
-Each ESAF (Experiment Safety Approval Form) is identified by a **friendly ID** such
-as `SB-01482-001`. During compilation, one tag is emitted per ESAF:
+Each ESAF has a **friendly ID** such as `SB-01482-001`. Two tags are generated
+per ESAF:
 
 ```yaml
-SB-01482-001:
+SB-01482-001-raw:
   groups:
-    - name: SB-01482-001    # ESAF participants (resolved from User Office)
-      role: facility_user
-    - name: 12.3.2-staff    # beamline staff also get read access
-      role: facility_user
+    - {name: SB-01482-001, role: facility_user}   # ESAF participants
+    - {name: 12.3.2-staff, role: facility_user}   # beamline staff
   auto_tags:
-    - name: data_admin      # site-wide data admins always inherit access
-    - name: 12.3.2-staff    # beamline staff tag applied automatically
+    - name: 12.3.2-staff
+
+SB-01482-001-processed:
+  groups:
+    - {name: SB-01482-001, role: data_contributor}
+    - {name: 12.3.2-staff, role: data_contributor}
+  auto_tags:
+    - name: data_admin
+    - name: 12.3.2-staff
 ```
 
-A data writer tags a node with `SB-01482-001`. Tiled then grants read access to:
-- every participant listed in that ESAF (resolved via their ORCID)
-- every staff member of beamline `12.3.2`
-- everyone in the `data_admin` tag
+Raw data is read-only for participants and staff. Processed data can also be
+written by them, and data admins have full access.
+
+### Proposal tags
+
+Each proposal (e.g. `ALS-13362`) gets `<proposal>-raw` and
+`<proposal>-processed` tags with the same shape. The proposal group contains
+everyone on the proposal plus everyone on any of its ESAFs. Staff of every
+beamline the proposal ran on are included.
 
 ### Beamline staff tags
 
-Each beamline gets an explicit staff tag of the form `<beamline>-staff` (e.g.
-`12.3.2-staff`). The group is populated from the User Office "beamline staff"
-endpoint and compiled to a list of ORCIDs.
+Each beamline gets a `<beamline>-staff` tag (e.g. `12.3.2-staff`), populated from
+the User Office beamline staff endpoint:
 
 ```yaml
 12.3.2-staff:
   groups:
-    - name: 12.3.2-staff
-      role: facility_user
+    - {name: 12.3.2-staff, role: facility_user}
 ```
 
-Staff tags can be applied directly to a node to grant access without requiring an
-ESAF — for example, internal beamline commissioning data. They are also applied
-automatically via `auto_tags` on every ESAF tag for that beamline (see above).
+Staff tags can be applied directly to a node, for example for commissioning data
+with no ESAF.
 
 ### Static / administrative tags
 
-Tags such as `data_admin` are defined statically in
-[`tag_definitions_stub.yaml`](src/splash_tiled/access_control/tag_definitions_stub.yaml) and list named users rather than
-dynamically resolved groups:
+Tags such as `data_admin` are defined in
+[`tag_definitions_stub.yaml`](src/splash_tiled/access_control/tag_definitions_stub.yaml)
+with named users:
 
 ```yaml
 data_admin:
   users:
-    - name: cara
+    - name: 0000-0002-1539-0297
       role: facility_admin
 ```
 
-These are merged verbatim into the generated YAML and compiled alongside the
-dynamic ESAF/staff tags.
+They are merged into the generated definitions and compiled with them. A
+template tag whose name collides with a generated ESAF or proposal tag is
+replaced by the generated one.
 
-### Tag flow summary
+### Access summary
 
 ```
-node tagged with SB-01482-001
+node tagged with SB-01482-001-processed
         │
-        ├─ SB-01482-001 group  →  ESAF participants  (facility_user)
-        ├─ 12.3.2-staff group  →  beamline staff     (facility_user)
+        ├─ SB-01482-001 group  →  ESAF participants  (data_contributor)
+        ├─ 12.3.2-staff group  →  beamline staff     (data_contributor)
         │
-        └─ auto_tags applied automatically:
-               data_admin      →  site admins        (facility_admin)
+        └─ auto_tags merged in at compile time:
+               data_admin      →  data admins        (facility_admin)
                12.3.2-staff    →  beamline staff     (facility_user)
 ```
 
 ---
 
-## The `access` CLI
+## Running an update
 
-All compile and query operations are available through the `access` command.
+### `update-tiled`
+
+```bash
+update-tiled fetch  --all --user-office-db data/user_office.db
+update-tiled update --user-office-db data/user_office.db --catalog-uri data/catalog.db
+update-tiled sync   --all --user-office-db data/user_office.db --catalog-uri data/catalog.db
+```
+
+- `--catalog-uri` takes a SQLite path or a `postgresql://` URI.
+- `fetch` and `sync` take `--beamline <bl>` (repeatable) or `--all`.
+- `sync` leaves the catalog untouched if the fetch fails.
+- `update` refuses to run if `user_office.db` does not exist. An empty
+  database would delete every generated tag.
+- `--generated-yaml <path>` also dumps the generated definitions to YAML,
+  for debugging. Nothing is written by default.
+- `--authn-uri` with `--provider` also compiles `user:<id>` principal tags from
+  Tiled's authentication database.
+
+Tiled reads tags from the catalog on every request, so changes take effect
+without a server restart.
+
+### The `access` CLI
 
 ```
-access compile all            # sync User Office APIs then compile tags
-access compile useroffice     # sync User Office APIs only (writes esafs.db)
-access compile compiled-tags  # compile tags from existing esafs.db
+access compile all            # fetch from User Office APIs, then compile into Tiled
+access compile useroffice     # fetch only (writes user_office.db)
+access compile tiled          # compile from an existing user_office.db
 
 access query beamlines
 access query proposals [--beamline 12.3.2] [--proposal SB]
@@ -148,78 +199,62 @@ access query proposal-members <esaf-friendly-id>
 access query beamline-members <beamline>
 access query user-proposals   <orcid>
 access query user-beamlines   <orcid>
-access query tags             <orcid>
+access query tags [<orcid>] [--like '%-raw']
 ```
 
-All compile subcommands default to `tags/esafs.db` and `tags/compiled_tags.db`.
-All query subcommands default to `--db-path tags/esafs.db` and
-`--compiled-db tags/compiled_tags.db`.
+- The `user_office.db` path defaults to `tags/user_office.db`
+  (`--esaf-db` / `--db-path`, or `USER_OFFICE_DB`).
+- `compile tiled`, `compile all` and `query tags` need the catalog
+  (`--catalog-uri`, or `TILED_CATALOG_URI`).
+- `query tags <orcid>` lists that user's tags, scopes and ownership.
+- Without an ORCID, `query tags` lists every tag with all granted scopes and
+  its owner count.
 
 ### Running from a container
 
-The `access-ctl` service is defined in `docker-compose.yaml` with
-`profiles: [access]` so it never starts automatically. Use
-`docker compose run` to invoke it on demand:
+The `access-ctl` service in `docker-compose.yaml` has `profiles: [access]`, so it
+never starts automatically. Run it on demand:
 
 ```bash
-docker compose run --rm access-ctl compile all
+docker compose run --rm -e TILED_CATALOG_URI=/app/data/catalog.db access-ctl compile all
 docker compose run --rm access-ctl query beamline-members 12.3.2
-docker compose run --rm access-ctl query tags 0000-0002-3979-8844
+docker compose run --rm -e TILED_CATALOG_URI=/app/data/catalog.db access-ctl query tags 0000-0002-3979-8844
 ```
 
----
+### Scheduled sync (`access-worker`)
 
-## How to run an update
-
-Updates are normally performed automatically by the `sync-worker` container on the
-schedule configured by `SYNC_CRON`. To trigger a manual update from the host:
-
-```bash
-# Full update: sync User Office APIs then compile tags
-access compile all
-
-# Or as two separate steps:
-access compile useroffice
-access compile compiled-tags
-```
-
-Tiled picks up the new `compiled_tags.db` automatically — no restart needed.
-
-### Environment variables (sync-worker)
+The `access-worker` service runs
+[`scripts/sync_scheduler.py`](scripts/sync_scheduler.py). It runs `update-tiled
+sync` once at startup and then on the `SYNC_CRON` schedule. A failed run is
+logged and retried on the next schedule.
 
 | Variable | Default | Description |
 |---|---|---|
 | `SYNC_CRON` | — | Cron expression for automatic sync (required) |
-| `BEAMLINES` | `12.3.2,9.3.2,7.0.2` | Comma-separated beamline list, or `all` |
-| `ESAF_DB_PATH` | `/app/tags/esafs.db` | Path to the ESAF SQLite database |
+| `BEAMLINES` | `all` | Comma-separated beamline list, or `all` |
+| `USER_OFFICE_DB` | `/app/data/user_office.db` | User Office SQLite database |
+| `TILED_CATALOG_URI` | `/app/data/catalog.db` | Tiled catalog database (path or URI) |
 | `TAGS_TEMPLATE` | `/app/src/.../tag_definitions_stub.yaml` | Static tag definitions template |
-| `GENERATED_TAGS_YAML` | `/app/tags/tag_definitions.generated.yml` | Generated YAML output path |
-| `COMPILED_TAGS_DB` | `/app/tags/compiled_tags.db` | Compiled tags output path |
+| `GENERATED_TAGS_YAML` | unset | Debugging: also dump the generated definitions to this YAML file |
+| `API_URL` | ESAF API | ESAF API base URL |
 
 ---
 
-## How to run the integration test
+## Tests
 
-An integration test is provided to verify that the tag compilation process works end-to-end with live data from the User Office API. This test is **skipped by default** to avoid hitting external services during normal test runs.
+Unit tests in `tests/test_update_tiled.py` compile into a temporary SQLite
+catalog. They check the resulting permissions through Tiled's own
+`AccessTagsParser` and cover `access query tags`. No network access is needed.
 
-To run the integration test:
+An integration test, `tests/test_user_office_integration.py`, fetches live data
+from the User Office API. It compiles that data into a catalog and checks that
+the `data_admin` users get their `facility_admin` scopes. It is skipped by
+default:
 
-1. Ensure you have network access to the User Office API and any required credentials or environment variables set (see project README for details).
-2. Run pytest with the `--user-office` marker enabled:
+```bash
+pixi run pytest -m user_office
+# or
+pytest -m user_office
+```
 
-  ```bash
-  pixi run pytest -m user_office
-  ```
-
-  Or, if running directly:
-
-  ```bash
-  pytest -m user_office
-  ```
-
-3. The test is located in `tests/test_user_office_integration.py`. It will call the User Office API, trigger tag compilation, and check that the expected tags appear in the compiled tags database.
-
-**Note:**
-- The test will be skipped unless you pass `-m user_office` to pytest.
-- This test is intended for development and CI environments where live API access is available and permitted.
-- For most development, the unit tests (which do not require live API access) are sufficient.
+The test is also skipped if the User Office API is unreachable.
