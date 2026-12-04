@@ -127,29 +127,21 @@ docker run -p 8000:8000 -v /path/to/data:/data splash_tiled
 
 ### Developer Compose Stack
 
-For access-control testing, use the compose stack in
-`docker-compose.dev.yaml`. It starts:
+`docker-compose.yaml` builds every service from the project `Containerfile`:
 
-- `tiled`: Tiled server from the project `Containerfile`
-- `sync-worker`: ESAF + staff sync loop from the same image, running on an interval
-- `seed-data`: one-shot service that creates a `beamlines` container with
-   beamline containers, ESAF containers, and array nodes with different
-   `access_blob.tags`
+- `tiled`: the Tiled server, with its catalog at `./data/catalog.db`
+- `access-worker`: fetches User Office data and compiles access tags into
+  the catalog on a schedule (see [TAGS.md](TAGS.md))
+- `access-ctl`: the `access` CLI, run on demand (`profiles: [access]`)
 
-Start server + sync worker:
+Start the server and the sync worker:
 
 ```bash
-docker compose -f docker-compose.dev.yaml up --build -d tiled sync-worker
+docker compose up --build -d tiled access-worker
 ```
 
-Seed the catalog data:
-
-```bash
-docker compose -f docker-compose.dev.yaml run --rm seed-data
-```
-
-Adjust sync cadence and target beamlines via environment variables in
-`docker-compose.dev.yaml`:
+Set the sync schedule and beamlines with the `access-worker` environment
+variables in `docker-compose.yaml`:
 
 - `SYNC_CRON` (for example: `*/5 * * * *`)
 - `BEAMLINES` (comma-separated list or `all`)
@@ -157,7 +149,7 @@ Adjust sync cadence and target beamlines via environment variables in
 Stop everything:
 
 ```bash
-docker compose -f docker-compose.dev.yaml down
+docker compose down
 ```
 
 ## CI/CD
@@ -189,23 +181,31 @@ The application can be configured through environment variables:
 - `TILED_SERVER_ENABLE_ORIGINS`: Configure CORS origins
 - `PYTHONPATH`: Python module search path
 
-## ESAF Sync Script
+## User Office Sync
 
-The repository includes a small CLI for loading ESAFs into SQLite.
+`update-tiled` loads ESAFs, proposals and beamline staff from the ALS User
+Office into `user_office.db`. It then compiles access tags from that data into
+the Tiled catalog:
 
 ```bash
-als-esaf-sync \
+update-tiled sync \
    --beamline 7.0.2 \
    --beamline 12.3.2 \
-   --db-path ./esafs.db
+   --user-office-db ./data/user_office.db \
+   --catalog-uri ./data/catalog.db
 ```
 
-The script stores data in four tables:
+`fetch` and `update` run the two steps separately. `user_office.db` has these
+tables:
 
 - `beamline` for sync metadata per beamline
-- `user` for PI, experimental lead, and participant identities
+- `user` for PI, experimental lead, participant and staff identities
 - `esaf` for the ESAF record itself
 - `esaf_user` for user-to-ESAF roles
+- `proposal` and `proposal_user` for proposals and their members
+- `beamline_staff_user` for beamline staff groups
+
+See [TAGS.md](TAGS.md) for how tags are generated and for the `access` CLI.
 
 ## Contributing
 

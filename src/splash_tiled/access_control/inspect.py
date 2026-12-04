@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from pathlib import Path
 from typing import Annotated, Optional
 
 import typer
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import create_async_engine
+from tiled.catalog import orm
+from tiled.utils import SCHEME_PATTERN
+
+from splash_tiled.access_control.update_tiled import normalize_database_uri
 
 app = typer.Typer(
     help="Query the ESAF database.",
@@ -12,15 +19,17 @@ app = typer.Typer(
 )
 
 _DB_OPTION = typer.Option(
-    Path("tags/esafs.db"),
+    Path("tags/user_office.db"),
     "--db-path",
-    help="Path to the ESAF SQLite database.",
+    envvar="USER_OFFICE_DB",
+    help="Path to the User Office SQLite database.",
 )
 
-_COMPILED_DB_OPTION = typer.Option(
-    Path("tags/compiled_tags.db"),
-    "--compiled-db",
-    help="Path to the compiled tags SQLite database.",
+_CATALOG_URI_OPTION = typer.Option(
+    ...,
+    "--catalog-uri",
+    envvar="TILED_CATALOG_URI",
+    help="Tiled catalog database (SQLite path or postgresql:// URI).",
 )
 
 
@@ -253,6 +262,85 @@ def beamline_members(
         typer.echo(f"{orcid:<22} {name or ''}")
 
 
+def _scope_value(scope: object) -> str:
+    return str(getattr(scope, "value", scope))
+
+
+async def _query_catalog_tags(
+    catalog_uri: str, orcid: Optional[str], like: Optional[str]
+) -> list[tuple[str, bool, list[str], str]]:
+    """Return (tag, is_public, sorted scopes, owner column) per tag.
+
+    With an ORCID, scopes are that principal's grants and the owner column is
+    'yes'/'no'. Without one, scopes are every scope granted on the tag and the
+    owner column is the number of owners.
+    """
+    tag = orm.AccessTag.__table__
+    principal = orm.AccessTagsPrincipal.__table__
+    grant = orm.AccessGrant.__table__
+    owner = orm.AccessTagOwnerAssociation.__table__
+
+    grants_statement = select(tag.c.name, grant.c.scope).select_from(
+        grant.join(tag, tag.c.id == grant.c.tag_id).join(
+            principal, principal.c.id == grant.c.principal_id
+        )
+    )
+    owners_statement = select(tag.c.name, principal.c.name).select_from(
+        owner.join(tag, tag.c.id == owner.c.tag_id).join(
+            principal, principal.c.id == owner.c.principal_id
+        )
+    )
+    tags_statement = select(tag.c.name, tag.c.is_public)
+    if orcid is not None:
+        grants_statement = grants_statement.where(principal.c.name == orcid)
+        owners_statement = owners_statement.where(principal.c.name == orcid)
+    if like:
+        grants_statement = grants_statement.where(tag.c.name.like(like))
+        owners_statement = owners_statement.where(tag.c.name.like(like))
+        tags_statement = tags_statement.where(tag.c.name.like(like))
+
+    if not SCHEME_PATTERN.match(catalog_uri) and not Path(catalog_uri).exists():
+        # Connecting would create an empty SQLite file.
+        raise typer.BadParameter(
+            f"Catalog database not found: {catalog_uri}", param_hint="--catalog-uri"
+        )
+    engine = create_async_engine(normalize_database_uri(catalog_uri))
+    try:
+        async with engine.connect() as conn:
+            existing = await conn.run_sync(
+                lambda sync_conn: sync_conn.dialect.has_table(sync_conn, tag.name)
+            )
+            if not existing:
+                raise typer.BadParameter(
+                    f"No access tags in {catalog_uri}. Run 'access compile tiled'.",
+                    param_hint="--catalog-uri",
+                )
+            is_public = dict((await conn.execute(tags_statement)).all())
+            scopes: dict[str, set[str]] = {}
+            for name, scope in await conn.execute(grants_statement):
+                scopes.setdefault(name, set()).add(_scope_value(scope))
+            owners: dict[str, set[str]] = {}
+            for name, owner_name in await conn.execute(owners_statement):
+                owners.setdefault(name, set()).add(owner_name)
+    finally:
+        await engine.dispose()
+
+    names = set(scopes) | set(owners) if orcid is not None else set(is_public)
+    return [
+        (
+            name,
+            bool(is_public.get(name)),
+            sorted(scopes.get(name, ())),
+            (
+                ("yes" if name in owners else "no")
+                if orcid is not None
+                else str(len(owners.get(name, ())))
+            ),
+        )
+        for name in sorted(names)
+    ]
+
+
 @app.command("tags")
 def tags(
     orcid: Annotated[
@@ -261,71 +349,27 @@ def tags(
     like: Optional[str] = typer.Option(
         None,
         "--like",
-        help="Filter tag names with SQL LIKE pattern. Use % for any"
+        help="Filter tag names with SQL LIKE pattern. Use % for any "
         "sequence (e.g. '%SB-01510-001%') and _ for a single character. Not regex.",
     ),
-    compiled_db: Path = _COMPILED_DB_OPTION,
+    catalog_uri: str = _CATALOG_URI_OPTION,
 ) -> None:
-    """List tags. With an ORCID, shows that user's tags with scopes and ownership.
+    """List access tags compiled into the Tiled catalog.
+
+    With an ORCID, shows that user's tags with scopes and ownership.
     Without an ORCID, lists all tags with an optional --like filter."""
-    with _connect(compiled_db) as conn:
-        if orcid is not None:
-            rows = conn.execute(
-                """
-                SELECT t.name,
-                       t.is_public,
-                       GROUP_CONCAT(s.name, ', ') AS scopes,
-                       EXISTS (
-                           SELECT 1 FROM tag_owners towner
-                           WHERE towner.tag_id = t.id AND towner.user_id = u.id
-                       ) AS is_owner
-                FROM tags t
-                JOIN tags_users_scopes tus ON tus.tag_id = t.id
-                JOIN users u ON u.id = tus.user_id
-                JOIN scopes s ON s.id = tus.scope_id
-                WHERE u.name = ?
-                GROUP BY t.name
-                ORDER BY t.name
-                """,
-                (orcid,),
-            ).fetchall()
-            if not rows:
-                typer.echo(f"No tags found for {orcid}")
-                return
-            typer.echo(f"{'TAG':<40} {'PUBLIC':<8} {'OWNER':<8} SCOPES")
-            typer.echo("-" * 90)
-            for tag, is_public, scopes, is_owner in rows:
-                typer.echo(
-                    f"{tag:<40} {'yes' if is_public else 'no':<8} {'yes' if is_owner else 'no':<8} {scopes or ''}"
-                )
-        else:
-            where = "WHERE t.name LIKE ?" if like else ""
-            params: list[str] = [like] if like else []
-            rows = conn.execute(
-                f"""
-                SELECT t.name,
-                       t.is_public,
-                       GROUP_CONCAT(DISTINCT s.name) AS scopes,
-                       COUNT(DISTINCT towner.user_id) AS owner_count
-                FROM tags t
-                LEFT JOIN tags_users_scopes tus ON tus.tag_id = t.id
-                LEFT JOIN scopes s ON s.id = tus.scope_id
-                LEFT JOIN tag_owners towner ON towner.tag_id = t.id
-                {where}
-                GROUP BY t.name
-                ORDER BY t.name
-                """,
-                params,
-            ).fetchall()
-            if not rows:
-                typer.echo("No tags found.")
-                return
-            typer.echo(f"{'TAG':<40} {'PUBLIC':<8} {'OWNERS':<8} SCOPES")
-            typer.echo("-" * 90)
-            for tag, is_public, scopes, owner_count in rows:
-                typer.echo(
-                    f"{tag:<40} {'yes' if is_public else 'no':<8} {owner_count:<8} {scopes or ''}"
-                )
+    rows = asyncio.run(_query_catalog_tags(catalog_uri, orcid, like))
+    if not rows:
+        typer.echo(f"No tags found for {orcid}" if orcid else "No tags found.")
+        return
+    owner_header = "OWNER" if orcid is not None else "OWNERS"
+    typer.echo(f"{'TAG':<40} {'PUBLIC':<8} {owner_header:<8} SCOPES")
+    typer.echo("-" * 90)
+    for name, public, scopes, owner_column in rows:
+        typer.echo(
+            f"{name:<40} {'yes' if public else 'no':<8} {owner_column:<8} "
+            f"{', '.join(scopes)}"
+        )
 
 
 def main() -> None:

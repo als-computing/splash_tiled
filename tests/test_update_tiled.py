@@ -175,3 +175,53 @@ def test_update_tiled_requires_existing_user_office_db(
         )
 
     assert not missing.exists()
+
+
+def test_query_tags_reads_catalog(
+    tmp_path: Path, user_office_db: Path, template_path: Path
+) -> None:
+    from typer.testing import CliRunner
+
+    from splash_tiled.access_control.inspect import app as query_app
+
+    catalog_uri = str(tmp_path / "catalog.db")
+    update_tiled(
+        user_office_db_path=user_office_db,
+        catalog_uri=catalog_uri,
+        tag_definitions_path=template_path,
+    )
+    runner = CliRunner()
+
+    result = runner.invoke(query_app, ["tags", PI_ORCID, "--catalog-uri", catalog_uri])
+    assert result.exit_code == 0, result.output
+    lines = {line.split()[0]: line for line in result.output.splitlines()[2:]}
+    assert set(lines) >= {"SB-01482-001-raw", "SB-01482-001-processed"}
+    assert "data_admin" not in lines
+    assert "read:data, read:metadata" in lines["SB-01482-001-raw"]
+
+    result = runner.invoke(query_app, ["tags", "cara", "--catalog-uri", catalog_uri])
+    assert result.exit_code == 0, result.output
+    data_admin = next(
+        line for line in result.output.splitlines() if line.startswith("data_admin ")
+    )
+    assert data_admin.split()[2] == "yes"  # cara owns data_admin
+
+    result = runner.invoke(
+        query_app, ["tags", "--like", "%-raw", "--catalog-uri", catalog_uri]
+    )
+    assert result.exit_code == 0, result.output
+    names = [line.split()[0] for line in result.output.splitlines()[2:]]
+    assert names and all(name.endswith("-raw") for name in names)
+
+    result = runner.invoke(
+        query_app, ["tags", "--catalog-uri", str(tmp_path / "empty.db")]
+    )
+    assert result.exit_code != 0
+    assert "not found" in result.output
+    assert not (tmp_path / "empty.db").exists()
+
+    uninitialized = tmp_path / "uninitialized.db"
+    sqlite3.connect(uninitialized).close()
+    result = runner.invoke(query_app, ["tags", "--catalog-uri", str(uninitialized)])
+    assert result.exit_code != 0
+    assert "No access tags" in result.output
