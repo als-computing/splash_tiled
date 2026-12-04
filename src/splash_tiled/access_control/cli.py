@@ -8,7 +8,10 @@ from tiled.client import from_uri
 from tiled.structures.core import StructureFamily
 
 from splash_tiled.access_control.inspect import app as query_app
-from splash_tiled.access_control.update_tiled import update_tiled
+from splash_tiled.access_control.update_tiled import (
+    redact_database_uri,
+    update_tiled,
+)
 from splash_tiled.access_control.user_office import (
     ALL_BEAMLINES,
     DEFAULT_API_URL,
@@ -16,9 +19,12 @@ from splash_tiled.access_control.user_office import (
     run,
 )
 
-app = typer.Typer(help="ALS access control management.", add_completion=False)
+app = typer.Typer(
+    help="ALS access control management.", add_completion=False, no_args_is_help=True
+)
 compile_app = typer.Typer(
     help="Build the User Office database and compile tags into Tiled.",
+    no_args_is_help=True,
     add_completion=False,
 )
 
@@ -40,7 +46,7 @@ _CATALOG_URI = typer.Option(
 _GENERATED_YAML = typer.Option(
     None,
     "--generated-yaml",
-    help="Keep the generated tag definitions YAML at this path.",
+    help="Also write the generated tag definitions to this YAML file (debugging).",
 )
 _TAG_DEFS = typer.Option(
     None,
@@ -87,7 +93,7 @@ def _update_tiled(
         tag_definitions_path=tag_definitions,
         generated_yaml_path=generated_yaml,
     )
-    typer.echo(f"Compiled {tag_count} tags into {catalog_uri}")
+    typer.echo(f"Compiled {tag_count} tags into {redact_database_uri(catalog_uri)}")
 
 
 @compile_app.command("tiled")

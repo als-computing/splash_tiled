@@ -11,10 +11,14 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from tiled.catalog import orm
 from tiled.utils import SCHEME_PATTERN
 
-from splash_tiled.access_control.update_tiled import normalize_database_uri
+from splash_tiled.access_control.update_tiled import (
+    normalize_database_uri,
+    redact_database_uri,
+)
 
 app = typer.Typer(
     help="Query the ESAF database.",
+    no_args_is_help=True,
     add_completion=False,
 )
 
@@ -312,7 +316,8 @@ async def _query_catalog_tags(
             )
             if not existing:
                 raise typer.BadParameter(
-                    f"No access tags in {catalog_uri}. Run 'access compile tiled'.",
+                    f"No access tags in {redact_database_uri(catalog_uri)}. "
+                    "Run 'access compile tiled'.",
                     param_hint="--catalog-uri",
                 )
             is_public = dict((await conn.execute(tags_statement)).all())

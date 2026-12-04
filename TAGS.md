@@ -16,7 +16,7 @@ User Office APIs ──fetch──▶ user_office.db ──update──▶ Tiled
   beamline staff)                            │           access_grants, ...)
                                              ▼
                tag_definitions_stub.yaml + generated tags
-               (tag_definitions.generated.yml, optional)
+               (built in memory; optionally dumped to YAML)
 ```
 
 1. **fetch** pulls ESAFs, proposals and beamline staff into `user_office.db`.
@@ -177,7 +177,8 @@ update-tiled sync   --all --user-office-db data/user_office.db --catalog-uri dat
 - `sync` leaves the catalog untouched if the fetch fails.
 - `update` refuses to run if `user_office.db` does not exist. An empty
   database would delete every generated tag.
-- `--generated-yaml <path>` keeps the generated definitions for inspection.
+- `--generated-yaml <path>` also dumps the generated definitions to YAML,
+  for debugging. Nothing is written by default.
 - `--authn-uri` with `--provider` also compiles `user:<id>` principal tags from
   Tiled's authentication database.
 
@@ -234,7 +235,7 @@ logged and retried on the next schedule.
 | `USER_OFFICE_DB` | `/app/data/user_office.db` | User Office SQLite database |
 | `TILED_CATALOG_URI` | `/app/data/catalog.db` | Tiled catalog database (path or URI) |
 | `TAGS_TEMPLATE` | `/app/src/.../tag_definitions_stub.yaml` | Static tag definitions template |
-| `GENERATED_TAGS_YAML` | `/app/data/tag_definitions.generated.yml` | Generated YAML, kept for inspection |
+| `GENERATED_TAGS_YAML` | unset | Debugging: also dump the generated definitions to this YAML file |
 | `API_URL` | ESAF API | ESAF API base URL |
 
 ---

@@ -15,17 +15,18 @@ the same commands work unchanged inside the Tiled container.
 import asyncio
 import logging
 import sqlite3
-import tempfile
 from pathlib import Path
 from typing import Any
 
 import typer
 import yaml  # type: ignore[import-untyped]
+from sqlalchemy.engine import make_url
 from tiled.access_control.access_tags import AccessTagsCompiler
 from tiled.access_control.scopes import ALL_SCOPES
 from tiled.server.settings import DatabaseSettings
 from tiled.utils import SCHEME_PATTERN, ensure_specified_sql_driver
 
+from splash_tiled.access_control.batched_tags import batched_tag_updates
 from splash_tiled.access_control.user_office import (
     DEFAULT_API_URL,
     DEFAULT_PROPOSALS_BY_BL_URL,
@@ -42,6 +43,7 @@ from splash_tiled.access_control.user_office import run as fetch_user_office
 logger = logging.getLogger(__name__)
 app = typer.Typer(
     help="Fetch User Office data and compile it into Tiled's access tags.",
+    no_args_is_help=True,
     add_completion=False,
 )
 
@@ -248,8 +250,18 @@ def normalize_database_uri(uri: str) -> str:
     return ensure_specified_sql_driver(uri)
 
 
+def redact_database_uri(uri: str) -> str:
+    """Return the URI with any password masked, for logs and messages."""
+    if not SCHEME_PATTERN.match(uri):
+        return uri  # a bare SQLite path has no credentials
+    try:
+        return make_url(uri).render_as_string(hide_password=True)
+    except Exception:
+        return "<unparseable database URI>"
+
+
 async def compile_into_catalog(
-    tag_definitions_yaml_path: Path,
+    tag_definitions: dict[str, Any],
     user_office_db_path: Path,
     catalog_uri: str,
     authn_uri: str | None = None,
@@ -266,16 +278,22 @@ async def compile_into_catalog(
 
     compiler = AccessTagsCompiler(
         ALL_SCOPES,
-        tag_definitions_yaml_path,
+        tag_definitions,
         DatabaseSettings(uri=normalize_database_uri(catalog_uri)),
         build_group_parser(user_office_db_path),
         **compiler_kwargs,
     )
     try:
         compiler.load_tag_config()
+        # load_tag_config() reads roles and tags from a dict but skips
+        # tag_owners (it only reads them from a YAML file), so add them here.
+        compiler.tag_owners.update(tag_definitions.get("tag_owners") or {})
         if authn_uri is not None:
             await compiler.load_principal_tags()
-        await compiler.compile()
+        # tiled's own update binds every tag into one statement, which
+        # overflows driver parameter limits at ALS scale.
+        with batched_tag_updates():
+            await compiler.compile()
     finally:
         # Engines are pooled per settings and bound to this event loop; dispose
         # them so a later asyncio.run() in the same process starts clean.
@@ -294,8 +312,8 @@ def update_tiled(
 ) -> int:
     """Compile tags from user_office.db into the Tiled catalog.
 
-    Returns the number of tags defined. If generated_yaml_path is None, the
-    generated YAML is written to a temporary file and discarded.
+    Returns the number of tags defined. The definitions are compiled from
+    memory; generated_yaml_path, if given, also dumps them for inspection.
     """
     require_user_office_db(user_office_db_path)
     if (authn_uri is None) != (provider is None):
@@ -309,21 +327,24 @@ def update_tiled(
         tag_definitions_path=tag_definitions_path,
     )
 
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        yaml_path = write_tag_definitions_yaml(
-            tag_definitions,
-            generated_yaml_path or Path(tmp_dir) / "tag_definitions.generated.yml",
+    if generated_yaml_path is not None:
+        written = write_tag_definitions_yaml(tag_definitions, generated_yaml_path)
+        logger.info("Wrote generated tag definitions to %s", written)
+
+    logger.info(
+        "Compiling %d tags into %s",
+        len(tag_definitions["tags"]),
+        redact_database_uri(catalog_uri),
+    )
+    asyncio.run(
+        compile_into_catalog(
+            tag_definitions=tag_definitions,
+            user_office_db_path=user_office_db_path,
+            catalog_uri=catalog_uri,
+            authn_uri=authn_uri,
+            provider=provider,
         )
-        logger.info("Compiling tags from %s into %s", yaml_path, catalog_uri)
-        asyncio.run(
-            compile_into_catalog(
-                tag_definitions_yaml_path=yaml_path,
-                user_office_db_path=user_office_db_path,
-                catalog_uri=catalog_uri,
-                authn_uri=authn_uri,
-                provider=provider,
-            )
-        )
+    )
 
     return len(tag_definitions["tags"])
 
@@ -373,7 +394,7 @@ _GENERATED_YAML = typer.Option(
     None,
     "--generated-yaml",
     envvar="GENERATED_TAGS_YAML",
-    help="Keep the generated tag definitions YAML at this path.",
+    help="Also write the generated tag definitions to this YAML file (debugging).",
 )
 _AUTHN_URI = typer.Option(
     None,
@@ -425,7 +446,7 @@ def _update(
         authn_uri=authn_uri,
         provider=provider,
     )
-    typer.echo(f"Compiled {tag_count} tags into {catalog_uri}")
+    typer.echo(f"Compiled {tag_count} tags into {redact_database_uri(catalog_uri)}")
 
 
 @app.command("fetch")

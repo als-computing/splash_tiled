@@ -225,3 +225,91 @@ def test_query_tags_reads_catalog(
     result = runner.invoke(query_app, ["tags", "--catalog-uri", str(uninitialized)])
     assert result.exit_code != 0
     assert "No access tags" in result.output
+
+
+def _many_tags(count: int) -> dict:
+    tags = {
+        f"tag-{i:05d}": {
+            "users": [{"name": f"user-{i % 500}", "role": "facility_user"}]
+        }
+        for i in range(count)
+    }
+    return {
+        "roles": {"facility_user": {"scopes": ["read:data", "read:metadata"]}},
+        "tags": tags,
+    }
+
+
+def test_compile_handles_more_tags_than_bind_parameter_limit(
+    tmp_path: Path, user_office_db: Path
+) -> None:
+    """20k tags bind 40k parameters in tiled's single upsert (limit ~32k)."""
+    from splash_tiled.access_control.update_tiled import compile_into_catalog
+
+    tag_definitions = _many_tags(20_000)
+    catalog_uri = str(tmp_path / "catalog.db")
+
+    def compile_once() -> None:
+        asyncio.run(
+            compile_into_catalog(
+                tag_definitions=tag_definitions,
+                user_office_db_path=user_office_db,
+                catalog_uri=catalog_uri,
+            )
+        )
+
+    # compile_into_catalog batches the update; recompiling exercises the
+    # diff against existing rows as well as the initial insert.
+    compile_once()
+    compile_once()
+
+    assert _scopes(catalog_uri, "tag-19999", "user-499") == {
+        "read:data",
+        "read:metadata",
+    }
+    assert _scopes(catalog_uri, "tag-00000", "user-1") == set()
+
+
+def test_redact_database_uri_hides_password() -> None:
+    from splash_tiled.access_control.update_tiled import redact_database_uri
+
+    redacted = redact_database_uri("postgresql://tiled:s3cret@postgres:5432/catalog")
+    assert "s3cret" not in redacted
+    assert redacted == "postgresql://tiled:***@postgres:5432/catalog"
+    assert redact_database_uri("/app/data/catalog.db") == "/app/data/catalog.db"
+    assert "s3cret" not in redact_database_uri("postgresql://tiled:s3cret@[bad")
+
+
+def test_update_command_does_not_print_password(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    user_office_db: Path,
+    template_path: Path,
+) -> None:
+    from typer.testing import CliRunner
+
+    from splash_tiled.access_control import update_tiled as module
+
+    async def fake_compile(**kwargs) -> None:
+        return None
+
+    monkeypatch.setattr(module, "compile_into_catalog", fake_compile)
+    uri = "postgresql://tiled:s3cret@postgres:5432/catalog"
+
+    with caplog.at_level("INFO"):
+        result = CliRunner().invoke(
+            module.app,
+            [
+                "update",
+                "--user-office-db",
+                str(user_office_db),
+                "--tag-definitions",
+                str(template_path),
+            ],
+            env={"TILED_CATALOG_URI": uri},
+        )
+
+    assert result.exit_code == 0, result.output
+    assert "postgresql://tiled:***@postgres:5432/catalog" in result.output
+    assert "s3cret" not in result.output
+    assert "s3cret" not in caplog.text

@@ -56,13 +56,15 @@ def parse_beamline_args(beamlines: str) -> list[str]:
 def sync_once(
     user_office_db: Path,
     tags_template: Path,
-    generated_tags_yaml: Path,
+    generated_tags_yaml: Path | None,
     catalog_uri: str,
     api_url: str,
     beamlines: str,
 ) -> None:
     user_office_db.parent.mkdir(parents=True, exist_ok=True)
-    generated_tags_yaml.parent.mkdir(parents=True, exist_ok=True)
+    debug_args = (
+        ["--generated-yaml", str(generated_tags_yaml)] if generated_tags_yaml else []
+    )
 
     start = time.monotonic()
     typer.echo(f"[{utc_now()}] Sync started")
@@ -77,16 +79,16 @@ def sync_once(
             *parse_beamline_args(beamlines),
             "--user-office-db",
             str(user_office_db),
-            "--catalog-uri",
-            catalog_uri,
             "--api-url",
             api_url,
             "--tag-definitions",
             str(tags_template),
-            "--generated-yaml",
-            str(generated_tags_yaml),
+            *debug_args,
         ],
         check=True,
+        # Pass the catalog URI by environment, not argv: argv is visible to
+        # anyone who can list processes, and the URI may hold a password.
+        env={**os.environ, "TILED_CATALOG_URI": catalog_uri},
     )
     typer.echo(f"[{utc_now()}] Sync finished — total {time.monotonic() - start:.1f}s")
 
@@ -122,9 +124,9 @@ def main(
         None,
         "--generated-tags-yaml",
         help=(
-            "Path to generated tags YAML. If omitted, uses "
-            "GENERATED_TAGS_YAML (default: /app/data/"
-            "tag_definitions.generated.yml)."
+            "Also dump the generated tag definitions to this YAML file, for "
+            "debugging. If omitted, uses GENERATED_TAGS_YAML; unset writes "
+            "nothing."
         ),
     ),
     catalog_uri: str | None = typer.Option(
@@ -148,11 +150,8 @@ def main(
             env_name="TAGS_TEMPLATE",
             default="/app/src/splash_tiled/access_control/tag_definitions_stub.yaml",
         ),
-        "generated_tags_yaml": resolve_path_option(
-            generated_tags_yaml,
-            env_name="GENERATED_TAGS_YAML",
-            default="/app/data/tag_definitions.generated.yml",
-        ),
+        "generated_tags_yaml": generated_tags_yaml
+        or (Path(value) if (value := get_env("GENERATED_TAGS_YAML", "")) else None),
         "catalog_uri": catalog_uri
         or get_env("TILED_CATALOG_URI", "/app/data/catalog.db"),
         "api_url": get_env(
