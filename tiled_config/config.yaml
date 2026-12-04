@@ -35,8 +35,6 @@ access_control:
     - "delete:node"
     - "create:node"
     - "register"
-    tags_db:
-      uri: "/app/data/compiled_tags.db"
     access_tags_parser: "tiled.access_control.access_tags:AccessTagsParser"
 
 

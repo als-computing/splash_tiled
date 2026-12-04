@@ -1,44 +1,66 @@
+"""Sync ALS User Office data into Tiled's access tags.
+
+Two steps, runnable separately or together:
+
+1. ``fetch``  -- pull ESAFs, proposals and beamline staff from the User Office
+   APIs into a local SQLite database (``user_office.db``).
+2. ``update`` -- generate tag definitions from ``user_office.db`` and compile
+   them directly into the Tiled catalog database. Tiled (>= 0.2.23) reads
+   access tags from the catalog, so no separate ``compiled_tags.db`` exists.
+
+``sync`` runs both. Every option can also be set by environment variable so
+the same commands work unchanged inside the Tiled container.
+"""
+
+import asyncio
 import logging
 import sqlite3
+import tempfile
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 import typer
 import yaml  # type: ignore[import-untyped]
 from tiled.access_control.access_tags import AccessTagsCompiler
 from tiled.access_control.scopes import ALL_SCOPES
+from tiled.server.settings import DatabaseSettings
+from tiled.utils import SCHEME_PATTERN, ensure_specified_sql_driver
 
 from splash_tiled.access_control.user_office import (
+    DEFAULT_API_URL,
+    DEFAULT_PROPOSALS_BY_BL_URL,
+    Beamline,
     get_beamline_staff_group_map,
     get_beamlines_by_proposal,
     get_esaf_friendly_ids_by_beamline,
     get_esaf_orcid_map,
     get_proposal_orcid_map,
+    resolve_beamlines,
 )
+from splash_tiled.access_control.user_office import run as fetch_user_office
 
 logger = logging.getLogger(__name__)
-app = typer.Typer(add_completion=False)
+app = typer.Typer(
+    help="Fetch User Office data and compile it into Tiled's access tags.",
+    add_completion=False,
+)
 
 
-def get_default_esaf_db_path() -> Path:
-    return Path(__file__).resolve().parents[3] / "esafs.db"
-
-
-def get_default_output_sqlite_path() -> Path:
-    return Path(__file__).resolve().parent / "compiled_tags.db"
+def get_default_user_office_db_path() -> Path:
+    return Path("user_office.db")
 
 
 def get_default_tag_definitions_path() -> Path:
     return Path(__file__).resolve().parent / "tag_definitions_stub.yaml"
 
 
-def get_default_generated_tag_definitions_path() -> Path:
-    return Path(__file__).resolve().parents[3] / "tag_definitions.generated.yml"
+# ---------------------------------------------------------------------------
+# Tag definition generation
+# ---------------------------------------------------------------------------
 
 
-def load_esaf_groups(esaf_db_path: Path) -> dict[str, list[str]]:
-    with sqlite3.connect(esaf_db_path) as connection:
+def load_user_office_groups(user_office_db_path: Path) -> dict[str, list[str]]:
+    with sqlite3.connect(user_office_db_path) as connection:
         groups = get_esaf_orcid_map(connection)
         groups.update(get_proposal_orcid_map(connection))
         beamline_staff_groups = get_beamline_staff_group_map(connection)
@@ -54,18 +76,18 @@ def load_tag_definitions_template(tag_definitions_path: Path) -> dict[str, Any]:
     if not isinstance(loaded, dict):
         raise typer.BadParameter(
             f"Expected a mapping at the top level of {tag_definitions_path}.",
-            param_hint="--tag-definitions-path",
+            param_hint="--tag-definitions",
         )
 
     return loaded
 
 
 def build_generated_tag_definitions(
-    esaf_db_path: Path,
+    user_office_db_path: Path,
     tag_definitions_path: Path,
 ) -> dict[str, Any]:
     template = load_tag_definitions_template(tag_definitions_path)
-    with sqlite3.connect(esaf_db_path) as connection:
+    with sqlite3.connect(user_office_db_path) as connection:
         esaf_ids_by_beamline = get_esaf_friendly_ids_by_beamline(connection)
         beamline_staff_groups = get_beamline_staff_group_map(connection)
         beamlines_by_proposal = get_beamlines_by_proposal(connection)
@@ -76,23 +98,23 @@ def build_generated_tag_definitions(
         for esaf_friendly_id in esaf_friendly_ids
     }
     proposal_friendly_id_set = set(beamlines_by_proposal.keys())
+    generated_names = {
+        f"{id_}{suffix}"
+        for id_ in esaf_friendly_id_set | proposal_friendly_id_set
+        for suffix in ("", "-raw", "-processed")
+    }
 
     template_tags = template.get("tags") or {}
     if not isinstance(template_tags, dict):
         raise typer.BadParameter(
             f"Expected 'tags' to be a mapping in {tag_definitions_path}.",
-            param_hint="--tag-definitions-path",
+            param_hint="--tag-definitions",
         )
 
     generated_tags = {
         name: value
         for name, value in template_tags.items()
-        if name not in esaf_friendly_id_set
-        and name not in proposal_friendly_id_set
-        and not any(
-            name in (f"{id_}-raw", f"{id_}-processed")
-            for id_ in esaf_friendly_id_set | proposal_friendly_id_set
-        )
+        if name not in generated_names
     }
 
     all_beamlines_with_staff = set(esaf_ids_by_beamline) | set(beamline_staff_groups)
@@ -112,25 +134,19 @@ def build_generated_tag_definitions(
 
     for beamline_name, esaf_friendly_ids in esaf_ids_by_beamline.items():
         beamline_staff_group_name = f"{beamline_name}-staff"
-
-        if beamline_name not in beamline_staff_groups:
-            beamline_staff_groups[beamline_name] = []
-
         for esaf_friendly_id in esaf_friendly_ids:
-            esaf_groups_read = [
-                {"name": esaf_friendly_id, "role": "facility_user"},
-                {"name": beamline_staff_group_name, "role": "facility_user"},
-            ]
-            esaf_groups_write = [
-                {"name": esaf_friendly_id, "role": "data_contributor"},
-                {"name": beamline_staff_group_name, "role": "data_contributor"},
-            ]
             generated_tags[f"{esaf_friendly_id}-raw"] = {
-                "groups": esaf_groups_read,
+                "groups": [
+                    {"name": esaf_friendly_id, "role": "facility_user"},
+                    {"name": beamline_staff_group_name, "role": "facility_user"},
+                ],
                 "auto_tags": [{"name": beamline_staff_group_name}],
             }
             generated_tags[f"{esaf_friendly_id}-processed"] = {
-                "groups": esaf_groups_write,
+                "groups": [
+                    {"name": esaf_friendly_id, "role": "data_contributor"},
+                    {"name": beamline_staff_group_name, "role": "data_contributor"},
+                ],
                 "auto_tags": [
                     {"name": "data_admin"},
                     {"name": beamline_staff_group_name},
@@ -184,46 +200,19 @@ def write_tag_definitions_yaml(
 
 
 def generate_tag_definitions_yaml(
-    esaf_db_path: Path,
+    user_office_db_path: Path,
     tag_definitions_path: Path,
     output_yaml_path: Path,
 ) -> Path:
     generated_tag_definitions = build_generated_tag_definitions(
-        esaf_db_path=esaf_db_path,
+        user_office_db_path=user_office_db_path,
         tag_definitions_path=tag_definitions_path,
     )
     return write_tag_definitions_yaml(generated_tag_definitions, output_yaml_path)
 
 
-def resolve_output_sqlite_path(output_sqlite_path: Path) -> Path:
-    return output_sqlite_path.expanduser().resolve()
-
-
-def ensure_output_sqlite_path(output_sqlite_path: Path) -> Path:
-    resolved_output_sqlite_path = resolve_output_sqlite_path(output_sqlite_path)
-    resolved_output_sqlite_path.parent.mkdir(parents=True, exist_ok=True)
-
-    try:
-        resolved_output_sqlite_path.touch(exist_ok=True)
-    except OSError as exc:
-        raise typer.BadParameter(
-            (
-                "Cannot create compiled tags database at "
-                f"{resolved_output_sqlite_path}. Choose a writable path."
-            ),
-            param_hint="--output-sqlite-path",
-        ) from exc
-
-    return resolved_output_sqlite_path
-
-
-def build_sqlite_uri(sqlite_path: Path) -> str:
-    resolved_sqlite_path = resolve_output_sqlite_path(sqlite_path)
-    return f"file:{quote(resolved_sqlite_path.as_posix(), safe='/')}"
-
-
-def build_group_parser(esaf_db_path: Path):
-    groups = load_esaf_groups(esaf_db_path)
+def build_group_parser(user_office_db_path: Path):
+    groups = load_user_office_groups(user_office_db_path)
 
     def group_parser(groupname):
         return groups.get(groupname, [])
@@ -231,97 +220,287 @@ def build_group_parser(esaf_db_path: Path):
     return group_parser
 
 
-def compile_tags(
-    output_sqlite_path: Path,
-    esaf_db_path: Path,
-    tag_definitions_path: Path,
-    generated_tag_definitions_path: Path,
-) -> None:
-    resolved_output_sqlite_path = ensure_output_sqlite_path(output_sqlite_path)
-    resolved_generated_tag_definitions_path = generate_tag_definitions_yaml(
-        esaf_db_path=esaf_db_path,
-        tag_definitions_path=tag_definitions_path,
-        output_yaml_path=generated_tag_definitions_path,
-    )
+# ---------------------------------------------------------------------------
+# Compile into the Tiled catalog
+# ---------------------------------------------------------------------------
 
-    logger.info(
-        "Compiling tags from %s → %s",
-        resolved_generated_tag_definitions_path,
-        resolved_output_sqlite_path,
-    )
-    access_tags_compiler = AccessTagsCompiler(
+
+def require_user_office_db(user_office_db_path: Path) -> Path:
+    """Fail if the User Office DB is missing.
+
+    sqlite3.connect() would silently create an empty database, and compiling
+    an empty tag set into the catalog deletes every generated tag that is not
+    assigned to data.
+    """
+    if not user_office_db_path.is_file():
+        raise typer.BadParameter(
+            f"User Office database {user_office_db_path} does not exist. "
+            "Run 'fetch' first.",
+            param_hint="--user-office-db",
+        )
+    return user_office_db_path
+
+
+def normalize_database_uri(uri: str) -> str:
+    """Turn a bare SQLite path into a URI; pass real URIs through unchanged."""
+    if not SCHEME_PATTERN.match(uri):
+        uri = f"sqlite:///{Path(uri).expanduser().resolve()}"
+    return ensure_specified_sql_driver(uri)
+
+
+async def compile_into_catalog(
+    tag_definitions_yaml_path: Path,
+    user_office_db_path: Path,
+    catalog_uri: str,
+    authn_uri: str | None = None,
+    provider: str | None = None,
+) -> None:
+    compiler_kwargs: dict[str, Any] = {}
+    if authn_uri is not None or provider is not None:
+        compiler_kwargs = {
+            "authn_database_settings": DatabaseSettings(
+                uri=normalize_database_uri(authn_uri) if authn_uri else None
+            ),
+            "provider": provider,
+        }
+
+    compiler = AccessTagsCompiler(
         ALL_SCOPES,
-        resolved_generated_tag_definitions_path,
-        {"uri": build_sqlite_uri(resolved_output_sqlite_path)},
-        build_group_parser(esaf_db_path),
+        tag_definitions_yaml_path,
+        DatabaseSettings(uri=normalize_database_uri(catalog_uri)),
+        build_group_parser(user_office_db_path),
+        **compiler_kwargs,
+    )
+    try:
+        compiler.load_tag_config()
+        if authn_uri is not None:
+            await compiler.load_principal_tags()
+        await compiler.compile()
+    finally:
+        # Engines are pooled per settings and bound to this event loop; dispose
+        # them so a later asyncio.run() in the same process starts clean.
+        await compiler._engine.dispose()
+        if compiler._authn_engine is not None:
+            await compiler._authn_engine.dispose()
+
+
+def update_tiled(
+    user_office_db_path: Path,
+    catalog_uri: str,
+    tag_definitions_path: Path | None = None,
+    generated_yaml_path: Path | None = None,
+    authn_uri: str | None = None,
+    provider: str | None = None,
+) -> int:
+    """Compile tags from user_office.db into the Tiled catalog.
+
+    Returns the number of tags defined. If generated_yaml_path is None, the
+    generated YAML is written to a temporary file and discarded.
+    """
+    require_user_office_db(user_office_db_path)
+    if (authn_uri is None) != (provider is None):
+        raise typer.BadParameter(
+            "--authn-uri and --provider must be given together.",
+            param_hint="--authn-uri/--provider",
+        )
+    tag_definitions_path = tag_definitions_path or get_default_tag_definitions_path()
+    tag_definitions = build_generated_tag_definitions(
+        user_office_db_path=user_office_db_path,
+        tag_definitions_path=tag_definitions_path,
     )
 
-    access_tags_compiler.load_tag_config()
-    access_tags_compiler.compile()
-    access_tags_compiler.connection.close()
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        yaml_path = write_tag_definitions_yaml(
+            tag_definitions,
+            generated_yaml_path or Path(tmp_dir) / "tag_definitions.generated.yml",
+        )
+        logger.info("Compiling tags from %s into %s", yaml_path, catalog_uri)
+        asyncio.run(
+            compile_into_catalog(
+                tag_definitions_yaml_path=yaml_path,
+                user_office_db_path=user_office_db_path,
+                catalog_uri=catalog_uri,
+                authn_uri=authn_uri,
+                provider=provider,
+            )
+        )
+
+    return len(tag_definitions["tags"])
 
 
-@app.command("generate-yaml")
-def generate_yaml_command(
-    output_yaml_path: Path = typer.Option(
-        get_default_generated_tag_definitions_path(),
-        "--output-yaml-path",
-        help="Path for the generated tag definitions YAML file.",
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+_USER_OFFICE_DB = typer.Option(
+    get_default_user_office_db_path(),
+    "--user-office-db",
+    envvar="USER_OFFICE_DB",
+    help="User Office SQLite database (created by 'fetch').",
+)
+_BEAMLINE = typer.Option(
+    [],
+    "--beamline",
+    help="Beamline to fetch. Repeat for multiple beamlines.",
+)
+_ALL = typer.Option(False, "--all", help="Fetch every known beamline.")
+_API_URL = typer.Option(
+    DEFAULT_API_URL, "--api-url", envvar="API_URL", help="ESAF API base URL."
+)
+_PROPOSALS_BY_BL_URL = typer.Option(
+    DEFAULT_PROPOSALS_BY_BL_URL,
+    "--proposals-by-bl-url",
+    envvar="PROPOSALS_BY_BL_URL",
+    help="Proposals-by-beamline API base URL.",
+)
+_TIMEOUT = typer.Option(30.0, "--timeout", help="HTTP timeout in seconds.")
+_CATALOG_URI = typer.Option(
+    ...,
+    "--catalog-uri",
+    envvar="TILED_CATALOG_URI",
+    help=(
+        "Tiled catalog database: a SQLite path (e.g. /app/data/catalog.db) "
+        "or a postgresql:// URI."
     ),
-    esaf_db_path: Path = typer.Option(
-        get_default_esaf_db_path(),
-        "--esaf-sqlite-path",
-        help="Path to the ESAF SQLite database used to build ESAF tags.",
+)
+_TAG_DEFINITIONS = typer.Option(
+    None,
+    "--tag-definitions",
+    envvar="TAGS_TEMPLATE",
+    help="Tag definitions template YAML. Defaults to the packaged stub.",
+)
+_GENERATED_YAML = typer.Option(
+    None,
+    "--generated-yaml",
+    envvar="GENERATED_TAGS_YAML",
+    help="Keep the generated tag definitions YAML at this path.",
+)
+_AUTHN_URI = typer.Option(
+    None,
+    "--authn-uri",
+    envvar="TILED_AUTHN_URI",
+    help=(
+        "Tiled authentication database. With --provider, also compiles "
+        "'user:<id>' principal tags."
     ),
-    tag_definitions_path: Path = typer.Option(
-        get_default_tag_definitions_path(),
-        "--tag-definitions-path",
-        help="Path to the template tag definitions YAML file.",
-    ),
-) -> None:
-    resolved_output_yaml_path = generate_tag_definitions_yaml(
-        esaf_db_path=esaf_db_path,
-        tag_definitions_path=tag_definitions_path,
-        output_yaml_path=output_yaml_path,
+)
+_PROVIDER = typer.Option(
+    None,
+    "--provider",
+    envvar="TILED_PROVIDER",
+    help="Authentication provider name for principal tags.",
+)
+
+
+def _fetch(
+    user_office_db: Path,
+    beamline: list[Beamline],
+    sync_all: bool,
+    api_url: str,
+    proposals_by_bl_url: str,
+    timeout: float,
+) -> int:
+    return fetch_user_office(
+        beamlines=resolve_beamlines(beamline, sync_all),
+        db_path=user_office_db,
+        api_url=api_url,
+        proposals_by_bl_url=proposals_by_bl_url,
+        timeout=timeout,
     )
-    typer.echo(f"Generated tag definitions at {resolved_output_yaml_path}")
 
 
-@app.command("compile")
-def compile_command(
-    output_sqlite_path: Path = typer.Option(
-        get_default_output_sqlite_path(),
-        "--output-sqlite-path",
-        help="Path for the compiled tags SQLite database.",
-    ),
-    esaf_db_path: Path = typer.Option(
-        get_default_esaf_db_path(),
-        "--esaf-sqlite-path",
-        help="Path to the ESAF SQLite database used to resolve groups.",
-    ),
-    tag_definitions_path: Path = typer.Option(
-        get_default_tag_definitions_path(),
-        "--tag-definitions-path",
-        help="Path to the template tag definitions YAML file.",
-    ),
-    generated_tag_definitions_path: Path = typer.Option(
-        get_default_generated_tag_definitions_path(),
-        "--generated-yaml-path",
-        help=(
-            "Path for the generated tag definitions YAML file passed to "
-            "AccessTagsCompiler."
-        ),
-    ),
+def _update(
+    user_office_db: Path,
+    catalog_uri: str,
+    tag_definitions: Path | None,
+    generated_yaml: Path | None,
+    authn_uri: str | None,
+    provider: str | None,
 ) -> None:
-    compile_tags(
-        output_sqlite_path=output_sqlite_path,
-        esaf_db_path=esaf_db_path,
-        tag_definitions_path=tag_definitions_path,
-        generated_tag_definitions_path=generated_tag_definitions_path,
+    tag_count = update_tiled(
+        user_office_db_path=user_office_db,
+        catalog_uri=catalog_uri,
+        tag_definitions_path=tag_definitions,
+        generated_yaml_path=generated_yaml,
+        authn_uri=authn_uri,
+        provider=provider,
+    )
+    typer.echo(f"Compiled {tag_count} tags into {catalog_uri}")
+
+
+@app.command("fetch")
+def fetch_command(
+    user_office_db: Path = _USER_OFFICE_DB,
+    beamline: list[Beamline] = _BEAMLINE,
+    sync_all: bool = _ALL,
+    api_url: str = _API_URL,
+    proposals_by_bl_url: str = _PROPOSALS_BY_BL_URL,
+    timeout: float = _TIMEOUT,
+) -> None:
+    """Fetch ESAFs, proposals and beamline staff into user_office.db."""
+    raise typer.Exit(
+        _fetch(
+            user_office_db, beamline, sync_all, api_url, proposals_by_bl_url, timeout
+        )
+    )
+
+
+@app.command("update")
+def update_command(
+    user_office_db: Path = _USER_OFFICE_DB,
+    catalog_uri: str = _CATALOG_URI,
+    tag_definitions: Path | None = _TAG_DEFINITIONS,
+    generated_yaml: Path | None = _GENERATED_YAML,
+    authn_uri: str | None = _AUTHN_URI,
+    provider: str | None = _PROVIDER,
+) -> None:
+    """Compile access tags from user_office.db into the Tiled catalog."""
+    _update(
+        user_office_db,
+        catalog_uri,
+        tag_definitions,
+        generated_yaml,
+        authn_uri,
+        provider,
+    )
+
+
+@app.command("sync")
+def sync_command(
+    user_office_db: Path = _USER_OFFICE_DB,
+    catalog_uri: str = _CATALOG_URI,
+    beamline: list[Beamline] = _BEAMLINE,
+    sync_all: bool = _ALL,
+    api_url: str = _API_URL,
+    proposals_by_bl_url: str = _PROPOSALS_BY_BL_URL,
+    timeout: float = _TIMEOUT,
+    tag_definitions: Path | None = _TAG_DEFINITIONS,
+    generated_yaml: Path | None = _GENERATED_YAML,
+    authn_uri: str | None = _AUTHN_URI,
+    provider: str | None = _PROVIDER,
+) -> None:
+    """Fetch from the User Office, then update the Tiled catalog.
+
+    The catalog is not touched if the fetch fails.
+    """
+    exit_code = _fetch(
+        user_office_db, beamline, sync_all, api_url, proposals_by_bl_url, timeout
+    )
+    if exit_code != 0:
+        typer.echo("Fetch failed; Tiled catalog not updated.", err=True)
+        raise typer.Exit(exit_code)
+    _update(
+        user_office_db,
+        catalog_uri,
+        tag_definitions,
+        generated_yaml,
+        authn_uri,
+        provider,
     )
 
 
 def main() -> None:
+    logging.basicConfig(level=logging.INFO)
     app()
 
 

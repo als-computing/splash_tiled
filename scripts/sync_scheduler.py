@@ -54,71 +54,59 @@ def parse_beamline_args(beamlines: str) -> list[str]:
 
 
 def sync_once(
-    esaf_db_path: Path,
+    user_office_db: Path,
     tags_template: Path,
     generated_tags_yaml: Path,
-    compiled_tags_db: Path,
+    catalog_uri: str,
     api_url: str,
     beamlines: str,
 ) -> None:
-
-    esaf_db_path.parent.mkdir(parents=True, exist_ok=True)
+    user_office_db.parent.mkdir(parents=True, exist_ok=True)
     generated_tags_yaml.parent.mkdir(parents=True, exist_ok=True)
-    compiled_tags_db.parent.mkdir(parents=True, exist_ok=True)
-
-    beamline_args = parse_beamline_args(beamlines)
 
     start = time.monotonic()
     typer.echo(f"[{utc_now()}] Sync started")
 
-    t0 = time.monotonic()
+    # Run in a subprocess so each sync gets a fresh interpreter and event loop.
     subprocess.run(
         [
             "python",
             "-m",
-            "splash_tiled.access_control.user_office",
-            *beamline_args,
-            "--db-path",
-            str(esaf_db_path),
+            "splash_tiled.access_control.update_tiled",
+            "sync",
+            *parse_beamline_args(beamlines),
+            "--user-office-db",
+            str(user_office_db),
+            "--catalog-uri",
+            catalog_uri,
             "--api-url",
             api_url,
-        ],
-        check=True,
-    )
-    typer.echo(
-        f"[{utc_now()}] User Office fetch complete ({time.monotonic() - t0:.1f}s)"
-    )
-
-    t0 = time.monotonic()
-    subprocess.run(
-        [
-            "python",
-            "-m",
-            "splash_tiled.access_control.tiled_tags",
-            "compile",
-            "--esaf-sqlite-path",
-            str(esaf_db_path),
-            "--output-sqlite-path",
-            str(compiled_tags_db),
-            "--tag-definitions-path",
+            "--tag-definitions",
             str(tags_template),
-            "--generated-yaml-path",
+            "--generated-yaml",
             str(generated_tags_yaml),
         ],
         check=True,
     )
-    typer.echo(f"[{utc_now()}] Tag compile complete ({time.monotonic() - t0:.1f}s)")
     typer.echo(f"[{utc_now()}] Sync finished — total {time.monotonic() - start:.1f}s")
+
+
+def run_sync(**kwargs) -> None:
+    try:
+        sync_once(**kwargs)
+    except subprocess.CalledProcessError as exc:
+        # Keep the scheduler alive; the next run retries.
+        typer.echo(f"[{utc_now()}] Sync failed (exit {exc.returncode})", err=True)
 
 
 @app.command()
 def main(
-    esaf_db_path: Path | None = typer.Option(
+    user_office_db: Path | None = typer.Option(
         None,
-        "--esaf-db-path",
+        "--user-office-db",
         help=(
-            "Path to ESAF SQLite DB. If omitted, uses ESAF_DB_PATH "
-            "(default: /app/tags/esafs.db)."
+            "Path to the User Office SQLite DB. If omitted, uses USER_OFFICE_DB "
+            "(default: /app/data/user_office.db)."
         ),
     ),
     tags_template: Path | None = typer.Option(
@@ -127,7 +115,7 @@ def main(
         help=(
             "Path to tag template YAML. If omitted, uses TAGS_TEMPLATE "
             "(default: /app/src/splash_tiled/access_control/"
-            "tag_definitions.yml)."
+            "tag_definitions_stub.yaml)."
         ),
     ),
     generated_tags_yaml: Path | None = typer.Option(
@@ -135,57 +123,49 @@ def main(
         "--generated-tags-yaml",
         help=(
             "Path to generated tags YAML. If omitted, uses "
-            "GENERATED_TAGS_YAML (default: /app/tags/"
+            "GENERATED_TAGS_YAML (default: /app/data/"
             "tag_definitions.generated.yml)."
         ),
     ),
-    compiled_tags_db: Path | None = typer.Option(
+    catalog_uri: str | None = typer.Option(
         None,
-        "--compiled-tags-db",
+        "--catalog-uri",
         help=(
-            "Path to compiled tags SQLite DB. If omitted, uses "
-            "COMPILED_TAGS_DB (default: /app/tags/compiled_tags.db)."
+            "Tiled catalog database (SQLite path or postgresql:// URI). If "
+            "omitted, uses TILED_CATALOG_URI (default: /app/data/catalog.db)."
         ),
     ),
 ) -> None:
     cron_expr = resolve_cron_expression(get_env("SYNC_CRON", ""))
-    resolved_esaf_db_path = resolve_path_option(
-        esaf_db_path,
-        env_name="ESAF_DB_PATH",
-        default="/app/tags/esafs.db",
-    )
-    resolved_tags_template = resolve_path_option(
-        tags_template,
-        env_name="TAGS_TEMPLATE",
-        default="/app/src/splash_tiled/access_control/tag_definitions_stub.yaml",
-    )
-    resolved_generated_tags_yaml = resolve_path_option(
-        generated_tags_yaml,
-        env_name="GENERATED_TAGS_YAML",
-        default="/app/tags/tag_definitions.generated.yml",
-    )
-    resolved_compiled_tags_db = resolve_path_option(
-        compiled_tags_db,
-        env_name="COMPILED_TAGS_DB",
-        default="/app/tags/compiled_tags.db",
-    )
-    api_url = get_env(
-        "API_URL",
-        "https://als-esaf.als.lbl.gov/EsafInformation/GetEsaf",
-    )
-    beamlines = get_env("BEAMLINES", "all")
+    sync_kwargs = {
+        "user_office_db": resolve_path_option(
+            user_office_db,
+            env_name="USER_OFFICE_DB",
+            default="/app/data/user_office.db",
+        ),
+        "tags_template": resolve_path_option(
+            tags_template,
+            env_name="TAGS_TEMPLATE",
+            default="/app/src/splash_tiled/access_control/tag_definitions_stub.yaml",
+        ),
+        "generated_tags_yaml": resolve_path_option(
+            generated_tags_yaml,
+            env_name="GENERATED_TAGS_YAML",
+            default="/app/data/tag_definitions.generated.yml",
+        ),
+        "catalog_uri": catalog_uri
+        or get_env("TILED_CATALOG_URI", "/app/data/catalog.db"),
+        "api_url": get_env(
+            "API_URL",
+            "https://als-esaf.als.lbl.gov/EsafInformation/GetEsaf",
+        ),
+        "beamlines": get_env("BEAMLINES", "all"),
+    }
 
     scheduler = BlockingScheduler(timezone="UTC")
 
-    # Prime the tags DB on service startup.
-    sync_once(
-        esaf_db_path=resolved_esaf_db_path,
-        tags_template=resolved_tags_template,
-        generated_tags_yaml=resolved_generated_tags_yaml,
-        compiled_tags_db=resolved_compiled_tags_db,
-        api_url=api_url,
-        beamlines=beamlines,
-    )
+    # Prime the catalog's access tags on service startup.
+    run_sync(**sync_kwargs)
 
     try:
         trigger = CronTrigger.from_crontab(cron_expr, timezone="UTC")
@@ -195,20 +175,13 @@ def main(
         ) from exc
 
     scheduler.add_job(
-        sync_once,
+        run_sync,
         trigger=trigger,
-        id="esaf-sync",
+        id="user-office-sync",
         max_instances=1,
         coalesce=True,
         misfire_grace_time=300,
-        kwargs={
-            "esaf_db_path": resolved_esaf_db_path,
-            "tags_template": resolved_tags_template,
-            "generated_tags_yaml": resolved_generated_tags_yaml,
-            "compiled_tags_db": resolved_compiled_tags_db,
-            "api_url": api_url,
-            "beamlines": beamlines,
-        },
+        kwargs=sync_kwargs,
     )
     logging.basicConfig()
     logging.getLogger("apscheduler").setLevel(logging.INFO)

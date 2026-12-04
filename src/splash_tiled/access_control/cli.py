@@ -8,10 +8,7 @@ from tiled.client import from_uri
 from tiled.structures.core import StructureFamily
 
 from splash_tiled.access_control.inspect import app as query_app
-from splash_tiled.access_control.tiled_tags import (
-    compile_tags,
-    get_default_tag_definitions_path,
-)
+from splash_tiled.access_control.update_tiled import update_tiled
 from splash_tiled.access_control.user_office import (
     ALL_BEAMLINES,
     DEFAULT_API_URL,
@@ -21,24 +18,29 @@ from splash_tiled.access_control.user_office import (
 
 app = typer.Typer(help="ALS access control management.", add_completion=False)
 compile_app = typer.Typer(
-    help="Build ESAF and compiled-tags databases.", add_completion=False
+    help="Build the User Office database and compile tags into Tiled.",
+    add_completion=False,
 )
 
 app.add_typer(query_app, name="query")
 app.add_typer(compile_app, name="compile")
 
 _ESAF_DB = typer.Option(
-    Path("tags/esafs.db"), "--esaf-db", help="ESAF SQLite database."
+    Path("tags/user_office.db"),
+    "--esaf-db",
+    envvar="USER_OFFICE_DB",
+    help="User Office SQLite database.",
 )
-_COMPILED_DB = typer.Option(
-    Path("tags/compiled_tags.db"),
-    "--compiled-db",
-    help="Compiled tags SQLite database.",
+_CATALOG_URI = typer.Option(
+    ...,
+    "--catalog-uri",
+    envvar="TILED_CATALOG_URI",
+    help="Tiled catalog database (SQLite path or postgresql:// URI).",
 )
 _GENERATED_YAML = typer.Option(
-    Path("tags/tag_definitions.generated.yml"),
+    None,
     "--generated-yaml",
-    help="Generated tag definitions YAML.",
+    help="Keep the generated tag definitions YAML at this path.",
 )
 _TAG_DEFS = typer.Option(
     None,
@@ -52,10 +54,6 @@ _PROPOSALS_BY_BL_URL = typer.Option(
     help="Proposals-by-beamline API base URL.",
 )
 _TIMEOUT = typer.Option(30.0, "--timeout", help="HTTP timeout in seconds.")
-
-
-def _resolve_tag_defs(tag_definitions: Optional[Path]) -> Path:
-    return tag_definitions or get_default_tag_definitions_path()
 
 
 @compile_app.command("useroffice")
@@ -77,33 +75,43 @@ def compile_useroffice(
     )
 
 
-@compile_app.command("compiled-tags")
-def compile_compiled_tags(
+def _update_tiled(
+    esaf_db: Path,
+    catalog_uri: str,
+    tag_definitions: Optional[Path],
+    generated_yaml: Optional[Path],
+) -> None:
+    tag_count = update_tiled(
+        user_office_db_path=esaf_db,
+        catalog_uri=catalog_uri,
+        tag_definitions_path=tag_definitions,
+        generated_yaml_path=generated_yaml,
+    )
+    typer.echo(f"Compiled {tag_count} tags into {catalog_uri}")
+
+
+@compile_app.command("tiled")
+def compile_tiled(
     esaf_db: Path = _ESAF_DB,
-    compiled_db: Path = _COMPILED_DB,
-    generated_yaml: Path = _GENERATED_YAML,
+    catalog_uri: str = _CATALOG_URI,
+    generated_yaml: Optional[Path] = _GENERATED_YAML,
     tag_definitions: Optional[Path] = _TAG_DEFS,
 ) -> None:
-    """Generate the compiled-tags database from the ESAF database."""
-    compile_tags(
-        output_sqlite_path=compiled_db,
-        esaf_db_path=esaf_db,
-        tag_definitions_path=_resolve_tag_defs(tag_definitions),
-        generated_tag_definitions_path=generated_yaml,
-    )
+    """Compile access tags from the User Office database into the Tiled catalog."""
+    _update_tiled(esaf_db, catalog_uri, tag_definitions, generated_yaml)
 
 
 @compile_app.command("all")
 def compile_all(
     esaf_db: Path = _ESAF_DB,
-    compiled_db: Path = _COMPILED_DB,
-    generated_yaml: Path = _GENERATED_YAML,
+    catalog_uri: str = _CATALOG_URI,
+    generated_yaml: Optional[Path] = _GENERATED_YAML,
     tag_definitions: Optional[Path] = _TAG_DEFS,
     api_url: str = _API_URL,
     proposals_by_bl_url: str = _PROPOSALS_BY_BL_URL,
     timeout: float = _TIMEOUT,
 ) -> None:
-    """Fetch from User Office APIs then compile tags."""
+    """Fetch from User Office APIs then compile tags into the Tiled catalog."""
     exit_code = run(
         beamlines=ALL_BEAMLINES,
         db_path=esaf_db,
@@ -113,12 +121,7 @@ def compile_all(
     )
     if exit_code != 0:
         raise typer.Exit(exit_code)
-    compile_tags(
-        output_sqlite_path=compiled_db,
-        esaf_db_path=esaf_db,
-        tag_definitions_path=_resolve_tag_defs(tag_definitions),
-        generated_tag_definitions_path=generated_yaml,
-    )
+    _update_tiled(esaf_db, catalog_uri, tag_definitions, generated_yaml)
 
 
 def _tag_recursive(node, tags: list[str], errors: list[str]) -> int:

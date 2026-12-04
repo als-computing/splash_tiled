@@ -809,7 +809,7 @@ def run(
                 sync_beamline_staff_groups(connection, staff_groups)
                 upsert_staff_users(connection, staff_data)
                 typer.echo(
-                    "Stored beamline staff groups " f"for {len(staff_groups)} beamlines"
+                    f"Stored beamline staff groups for {len(staff_groups)} beamlines"
                 )
             except httpx.HTTPError as error:
                 typer.echo(
@@ -911,9 +911,9 @@ def cli(
         help="Sync every beamline defined in the Beamline enum.",
     ),
     db_path: Path = typer.Option(
-        Path("esafs.db"),
+        Path("user_office.db"),
         "--db-path",
-        help="SQLite database path. Defaults to ./esafs.db.",
+        help="SQLite database path. Defaults to ./user_office.db.",
     ),
     api_url: str = typer.Option(
         DEFAULT_API_URL,

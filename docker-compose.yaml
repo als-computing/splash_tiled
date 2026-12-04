@@ -43,8 +43,8 @@ services:
     environment:
       SYNC_CRON: "*/5 * * * *"
       BEAMLINES: "12.3.2,9.3.2,7.0.2"
-      ESAF_DB_PATH: /app/data/esafs.db
-      COMPILED_TAGS_DB: /app/data/compiled_tags.db
+      USER_OFFICE_DB: /app/data/user_office.db
+      TILED_CATALOG_URI: /app/data/catalog.db
       GENERATED_TAGS_YAML: /app/data/tag_definitions.generated.yml
       TAGS_TEMPLATE: /app/src/splash_tiled/access_control/tag_definitions_stub.yaml
     volumes:
