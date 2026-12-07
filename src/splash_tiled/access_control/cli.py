@@ -8,6 +8,11 @@ from tiled.client import from_uri
 from tiled.structures.core import StructureFamily
 
 from splash_tiled.access_control.inspect import app as query_app
+from splash_tiled.access_control.tiled_settings import (
+    TILED_CONFIG_ENV,
+    TiledSettings,
+    resolve_tiled_settings,
+)
 from splash_tiled.access_control.update_tiled import (
     redact_database_uri,
     update_tiled,
@@ -37,11 +42,29 @@ _ESAF_DB = typer.Option(
     envvar="USER_OFFICE_DB",
     help="User Office SQLite database.",
 )
+_TILED_CONFIG = typer.Option(
+    None,
+    "--tiled-config",
+    envvar=TILED_CONFIG_ENV,
+    help=(
+        "Tiled server config file or directory. The catalog, authentication "
+        "database, provider and scopes are read from it unless given below."
+    ),
+)
 _CATALOG_URI = typer.Option(
-    ...,
+    None,
     "--catalog-uri",
-    envvar="TILED_CATALOG_URI",
-    help="Tiled catalog database (SQLite path or postgresql:// URI).",
+    help="Tiled catalog database. Default: catalog.uri from the tiled config.",
+)
+_AUTHN_URI = typer.Option(
+    None,
+    "--authn-uri",
+    help="Tiled authentication database. Default: database.uri from the config.",
+)
+_PROVIDER = typer.Option(
+    None,
+    "--provider",
+    help="Provider for 'user:<id>' tags. Default: the access policy's provider.",
 )
 _GENERATED_YAML = typer.Option(
     None,
@@ -83,34 +106,48 @@ def compile_useroffice(
 
 def _update_tiled(
     esaf_db: Path,
-    catalog_uri: str,
+    settings: TiledSettings,
     tag_definitions: Optional[Path],
     generated_yaml: Optional[Path],
 ) -> None:
     tag_count = update_tiled(
         user_office_db_path=esaf_db,
-        catalog_uri=catalog_uri,
+        settings=settings,
         tag_definitions_path=tag_definitions,
         generated_yaml_path=generated_yaml,
     )
-    typer.echo(f"Compiled {tag_count} tags into {redact_database_uri(catalog_uri)}")
+    typer.echo(
+        f"Compiled {tag_count} tags into {redact_database_uri(settings.catalog_uri)}"
+    )
 
 
 @compile_app.command("tiled")
 def compile_tiled(
     esaf_db: Path = _ESAF_DB,
-    catalog_uri: str = _CATALOG_URI,
+    tiled_config: Optional[Path] = _TILED_CONFIG,
+    catalog_uri: Optional[str] = _CATALOG_URI,
+    authn_uri: Optional[str] = _AUTHN_URI,
+    provider: Optional[str] = _PROVIDER,
     generated_yaml: Optional[Path] = _GENERATED_YAML,
     tag_definitions: Optional[Path] = _TAG_DEFS,
 ) -> None:
     """Compile access tags from the User Office database into the Tiled catalog."""
-    _update_tiled(esaf_db, catalog_uri, tag_definitions, generated_yaml)
+    settings = resolve_tiled_settings(
+        tiled_config=tiled_config,
+        catalog_uri=catalog_uri,
+        authn_uri=authn_uri,
+        provider=provider,
+    )
+    _update_tiled(esaf_db, settings, tag_definitions, generated_yaml)
 
 
 @compile_app.command("all")
 def compile_all(
     esaf_db: Path = _ESAF_DB,
-    catalog_uri: str = _CATALOG_URI,
+    tiled_config: Optional[Path] = _TILED_CONFIG,
+    catalog_uri: Optional[str] = _CATALOG_URI,
+    authn_uri: Optional[str] = _AUTHN_URI,
+    provider: Optional[str] = _PROVIDER,
     generated_yaml: Optional[Path] = _GENERATED_YAML,
     tag_definitions: Optional[Path] = _TAG_DEFS,
     api_url: str = _API_URL,
@@ -118,6 +155,13 @@ def compile_all(
     timeout: float = _TIMEOUT,
 ) -> None:
     """Fetch from User Office APIs then compile tags into the Tiled catalog."""
+    # Resolve first: a bad config should fail before a long fetch.
+    settings = resolve_tiled_settings(
+        tiled_config=tiled_config,
+        catalog_uri=catalog_uri,
+        authn_uri=authn_uri,
+        provider=provider,
+    )
     exit_code = run(
         beamlines=ALL_BEAMLINES,
         db_path=esaf_db,
@@ -127,7 +171,7 @@ def compile_all(
     )
     if exit_code != 0:
         raise typer.Exit(exit_code)
-    _update_tiled(esaf_db, catalog_uri, tag_definitions, generated_yaml)
+    _update_tiled(esaf_db, settings, tag_definitions, generated_yaml)
 
 
 def _tag_recursive(node, tags: list[str], errors: list[str]) -> int:

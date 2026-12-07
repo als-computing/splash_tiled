@@ -129,7 +129,9 @@ docker run -p 8000:8000 -v /path/to/data:/data splash_tiled
 
 `docker-compose.yaml` builds every service from the project `Containerfile`:
 
-- `tiled`: the Tiled server, with its catalog at `./data/catalog.db`
+- `postgres`: Postgres 17 with two databases: `catalog` (Tiled's catalog,
+  including access tags) and `authn` (Tiled's logins and principals)
+- `tiled`: the Tiled server
 - `access-worker`: fetches User Office data and compiles access tags into
   the catalog on a schedule (see [TAGS.md](TAGS.md))
 - `access-ctl`: the `access` CLI, run on demand (`profiles: [access]`)
@@ -192,15 +194,22 @@ The application can be configured through environment variables:
 
 `update-tiled` loads ESAFs, proposals and beamline staff from the ALS User
 Office into `user_office.db`. It then compiles access tags from that data into
-the Tiled catalog:
+the Tiled catalog, along with a `user:<id>` tag for every user in Tiled's
+authentication database:
 
 ```bash
 update-tiled sync \
    --beamline 7.0.2 \
    --beamline 12.3.2 \
    --user-office-db ./data/user_office.db \
-   --catalog-uri ./data/catalog.db
+   --tiled-config ./tiled_config/config.yaml
 ```
+
+The catalog and authentication databases, the provider and the scopes are read
+from the Tiled server's config, so they always match the server. The config
+reads the database URIs from `TILED_CATALOG_URI` and `TILED_AUTHN_URI`, which
+keeps passwords out of the process list. `--catalog-uri`, `--authn-uri` and
+`--provider` override the config.
 
 `fetch` and `update` run the two steps separately. `user_office.db` has these
 tables:
