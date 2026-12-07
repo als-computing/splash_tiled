@@ -8,6 +8,10 @@ import yaml  # type: ignore[import-untyped]
 from tiled.access_control.access_tags import AccessTagsParser
 from tiled.server.settings import DatabaseSettings
 
+from splash_tiled.access_control.tiled_settings import (
+    TiledSettings,
+    resolve_tiled_settings,
+)
 from splash_tiled.access_control.update_tiled import (
     build_generated_tag_definitions,
     normalize_database_uri,
@@ -67,11 +71,29 @@ ESAF = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _no_tiled_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Don't let a developer's TILED_CONFIG leak into the tests."""
+    monkeypatch.delenv("TILED_CONFIG", raising=False)
+
+
+def _settings(catalog_uri: str, authn_uri: str) -> TiledSettings:
+    return resolve_tiled_settings(
+        catalog_uri=catalog_uri, authn_uri=authn_uri, provider="local"
+    )
+
+
 @pytest.fixture
 def template_path(tmp_path: Path) -> Path:
     path = tmp_path / "tag_definitions_stub.yaml"
     path.write_text(TEMPLATE.lstrip(), encoding="utf-8")
     return path
+
+
+@pytest.fixture
+def authn_uri(tmp_path: Path) -> str:
+    """An authn database tiled has not created yet: no principal tags."""
+    return str(tmp_path / "authn.db")
 
 
 @pytest.fixture
@@ -122,14 +144,14 @@ def test_build_generated_tag_definitions(
 
 
 def test_update_tiled_compiles_into_catalog(
-    tmp_path: Path, user_office_db: Path, template_path: Path
+    tmp_path: Path, user_office_db: Path, template_path: Path, authn_uri: str
 ) -> None:
     catalog_uri = str(tmp_path / "catalog.db")
     generated_yaml = tmp_path / "generated.yml"
 
     tag_count = update_tiled(
         user_office_db_path=user_office_db,
-        catalog_uri=catalog_uri,
+        settings=_settings(catalog_uri, authn_uri),
         tag_definitions_path=template_path,
         generated_yaml_path=generated_yaml,
     )
@@ -154,7 +176,7 @@ def test_update_tiled_compiles_into_catalog(
     assert (
         update_tiled(
             user_office_db_path=user_office_db,
-            catalog_uri=catalog_uri,
+            settings=_settings(catalog_uri, authn_uri),
             tag_definitions_path=template_path,
         )
         == tag_count
@@ -170,7 +192,9 @@ def test_update_tiled_requires_existing_user_office_db(
     with pytest.raises(typer.BadParameter, match="does not exist"):
         update_tiled(
             user_office_db_path=missing,
-            catalog_uri=str(tmp_path / "catalog.db"),
+            settings=_settings(
+                str(tmp_path / "catalog.db"), str(tmp_path / "authn.db")
+            ),
             tag_definitions_path=template_path,
         )
 
@@ -178,7 +202,7 @@ def test_update_tiled_requires_existing_user_office_db(
 
 
 def test_query_tags_reads_catalog(
-    tmp_path: Path, user_office_db: Path, template_path: Path
+    tmp_path: Path, user_office_db: Path, template_path: Path, authn_uri: str
 ) -> None:
     from typer.testing import CliRunner
 
@@ -187,7 +211,7 @@ def test_query_tags_reads_catalog(
     catalog_uri = str(tmp_path / "catalog.db")
     update_tiled(
         user_office_db_path=user_office_db,
-        catalog_uri=catalog_uri,
+        settings=_settings(catalog_uri, authn_uri),
         tag_definitions_path=template_path,
     )
     runner = CliRunner()
@@ -254,7 +278,7 @@ def test_compile_handles_more_tags_than_bind_parameter_limit(
             compile_into_catalog(
                 tag_definitions=tag_definitions,
                 user_office_db_path=user_office_db,
-                catalog_uri=catalog_uri,
+                settings=_settings(catalog_uri, str(tmp_path / "authn.db")),
             )
         )
 
@@ -270,6 +294,40 @@ def test_compile_handles_more_tags_than_bind_parameter_limit(
     assert _scopes(catalog_uri, "tag-00000", "user-1") == set()
 
 
+def test_update_tiled_compiles_principal_tags(
+    tmp_path: Path, user_office_db: Path, template_path: Path
+) -> None:
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+    from tiled.authn_database.core import create_user, initialize_database
+
+    authn_uri = str(tmp_path / "authn.db")
+
+    async def seed() -> None:
+        engine = create_async_engine(normalize_database_uri(authn_uri))
+        try:
+            await initialize_database(engine)
+            async with AsyncSession(engine, expire_on_commit=False) as db:
+                await create_user(db, "local", "bob")
+                await create_user(db, "other", "mallory")
+        finally:
+            await engine.dispose()
+
+    asyncio.run(seed())
+    catalog_uri = str(tmp_path / "catalog.db")
+    update_tiled(
+        user_office_db_path=user_office_db,
+        settings=_settings(catalog_uri, authn_uri),
+        tag_definitions_path=template_path,
+    )
+
+    assert "read:data" in _scopes(catalog_uri, "user:bob", "bob")
+    assert _scopes(catalog_uri, "user:bob", "alice") == set()
+    # Only identities from the configured provider ('local') get a tag.
+    assert _scopes(catalog_uri, "user:mallory", "mallory") == set()
+    # The generated tags are compiled alongside the principal tags.
+    assert "read:data" in _scopes(catalog_uri, "SB-01482-001-raw", PI_ORCID)
+
+
 def test_redact_database_uri_hides_password() -> None:
     from splash_tiled.access_control.update_tiled import redact_database_uri
 
@@ -281,6 +339,7 @@ def test_redact_database_uri_hides_password() -> None:
 
 
 def test_update_command_does_not_print_password(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     user_office_db: Path,
@@ -295,6 +354,12 @@ def test_update_command_does_not_print_password(
 
     monkeypatch.setattr(module, "compile_into_catalog", fake_compile)
     uri = "postgresql://tiled:s3cret@postgres:5432/catalog"
+    config = tmp_path / "config.yml"
+    config.write_text(
+        "database:\n  uri: ${TILED_CATALOG_URI}\n"
+        "catalog:\n  uri: ${TILED_CATALOG_URI}\n"
+        "access_control:\n  args:\n    provider: local\n"
+    )
 
     with caplog.at_level("INFO"):
         result = CliRunner().invoke(
@@ -306,10 +371,94 @@ def test_update_command_does_not_print_password(
                 "--tag-definitions",
                 str(template_path),
             ],
-            env={"TILED_CATALOG_URI": uri},
+            env={"TILED_CATALOG_URI": uri, "TILED_CONFIG": str(config)},
         )
 
     assert result.exit_code == 0, result.output
     assert "postgresql://tiled:***@postgres:5432/catalog" in result.output
     assert "s3cret" not in result.output
     assert "s3cret" not in caplog.text
+
+
+TILED_CONFIG_YAML = """
+authentication:
+  providers:
+    - provider: local
+      authenticator: tiled.authenticators:DictionaryAuthenticator
+      args:
+        users_to_passwords:
+          alice: ${ALICE_PASSWORD}
+database:
+  uri: ${TEST_AUTHN_URI}
+catalog:
+  uri: ${TEST_CATALOG_URI}
+access_control:
+  access_policy: "tiled.access_control.access_policies:TagBasedAccessPolicy"
+  args:
+    provider: local
+    scopes: ["read:metadata", "read:data"]
+"""
+
+
+@pytest.fixture
+def tiled_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    path = tmp_path / "config.yml"
+    path.write_text(TILED_CONFIG_YAML)
+    monkeypatch.setenv("TEST_CATALOG_URI", "postgresql://u:p@db/catalog")
+    monkeypatch.setenv("TEST_AUTHN_URI", "postgresql://u:p@db/authn")
+    monkeypatch.delenv("ALICE_PASSWORD", raising=False)  # not needed
+    return path
+
+
+def test_settings_read_from_tiled_config(tiled_config: Path) -> None:
+    settings = resolve_tiled_settings(tiled_config=tiled_config)
+
+    assert settings == TiledSettings(
+        catalog_uri="postgresql://u:p@db/catalog",
+        authn_uri="postgresql://u:p@db/authn",
+        provider="local",
+        scopes=("read:metadata", "read:data"),
+    )
+
+
+def test_settings_read_from_tiled_config_env(
+    tiled_config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TILED_CONFIG", str(tiled_config.parent))  # a directory
+
+    assert resolve_tiled_settings().provider == "local"
+
+
+def test_explicit_settings_override_tiled_config(tiled_config: Path) -> None:
+    settings = resolve_tiled_settings(
+        tiled_config=tiled_config,
+        catalog_uri="catalog.db",
+        authn_uri="authn.db",
+        provider="other",
+    )
+
+    assert (settings.catalog_uri, settings.authn_uri, settings.provider) == (
+        "catalog.db",
+        "authn.db",
+        "other",
+    )
+    assert settings.scopes == ("read:metadata", "read:data")
+
+
+def test_unset_config_variable_is_an_error(
+    tiled_config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("TEST_AUTHN_URI")
+
+    with pytest.raises(typer.BadParameter, match="--authn-uri"):
+        resolve_tiled_settings(tiled_config=tiled_config)
+
+
+def test_missing_provider_is_an_error() -> None:
+    with pytest.raises(typer.BadParameter, match="--provider"):
+        resolve_tiled_settings(catalog_uri="catalog.db", authn_uri="authn.db")
+
+
+def test_missing_catalog_is_an_error() -> None:
+    with pytest.raises(typer.BadParameter, match="--catalog-uri"):
+        resolve_tiled_settings(authn_uri="authn.db", provider="local")

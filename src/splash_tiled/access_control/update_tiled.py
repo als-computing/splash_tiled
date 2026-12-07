@@ -8,8 +8,10 @@ Two steps, runnable separately or together:
    them directly into the Tiled catalog database. Tiled (>= 0.2.23) reads
    access tags from the catalog, so no separate ``compiled_tags.db`` exists.
 
-``sync`` runs both. Every option can also be set by environment variable so
-the same commands work unchanged inside the Tiled container.
+``sync`` runs both. The catalog, authentication database, provider and
+scopes are read from tiled's own config (``--tiled-config`` / TILED_CONFIG),
+so they always match the server; each can be overridden by its own option.
+Every option can also be set by environment variable.
 """
 
 import asyncio
@@ -22,11 +24,15 @@ import typer
 import yaml  # type: ignore[import-untyped]
 from sqlalchemy.engine import make_url
 from tiled.access_control.access_tags import AccessTagsCompiler
-from tiled.access_control.scopes import ALL_SCOPES
 from tiled.server.settings import DatabaseSettings
 from tiled.utils import SCHEME_PATTERN, ensure_specified_sql_driver
 
 from splash_tiled.access_control.batched_tags import batched_tag_updates
+from splash_tiled.access_control.tiled_settings import (
+    TILED_CONFIG_ENV,
+    TiledSettings,
+    resolve_tiled_settings,
+)
 from splash_tiled.access_control.user_office import (
     DEFAULT_API_URL,
     DEFAULT_PROPOSALS_BY_BL_URL,
@@ -263,33 +269,27 @@ def redact_database_uri(uri: str) -> str:
 async def compile_into_catalog(
     tag_definitions: dict[str, Any],
     user_office_db_path: Path,
-    catalog_uri: str,
-    authn_uri: str | None = None,
-    provider: str | None = None,
+    settings: TiledSettings,
 ) -> None:
-    compiler_kwargs: dict[str, Any] = {}
-    if authn_uri is not None or provider is not None:
-        compiler_kwargs = {
-            "authn_database_settings": DatabaseSettings(
-                uri=normalize_database_uri(authn_uri) if authn_uri else None
-            ),
-            "provider": provider,
-        }
-
     compiler = AccessTagsCompiler(
-        ALL_SCOPES,
+        list(settings.scopes),
         tag_definitions,
-        DatabaseSettings(uri=normalize_database_uri(catalog_uri)),
+        DatabaseSettings(uri=normalize_database_uri(settings.catalog_uri)),
         build_group_parser(user_office_db_path),
-        **compiler_kwargs,
+        authn_database_settings=DatabaseSettings(
+            uri=normalize_database_uri(settings.authn_uri)
+        ),
+        provider=settings.provider,
     )
     try:
         compiler.load_tag_config()
         # load_tag_config() reads roles and tags from a dict but skips
         # tag_owners (it only reads them from a YAML file), so add them here.
         compiler.tag_owners.update(tag_definitions.get("tag_owners") or {})
-        if authn_uri is not None:
-            await compiler.load_principal_tags()
+        # A 'user:<id>' tag for every principal tiled has seen log in, so
+        # data can be tagged to a single user. tiled warns and loads none if
+        # the authn database is not initialized yet (no one has logged in).
+        await compiler.load_principal_tags()
         # tiled's own update binds every tag into one statement, which
         # overflows driver parameter limits at ALS scale.
         with batched_tag_updates():
@@ -298,17 +298,14 @@ async def compile_into_catalog(
         # Engines are pooled per settings and bound to this event loop; dispose
         # them so a later asyncio.run() in the same process starts clean.
         await compiler._engine.dispose()
-        if compiler._authn_engine is not None:
-            await compiler._authn_engine.dispose()
+        await compiler._authn_engine.dispose()
 
 
 def update_tiled(
     user_office_db_path: Path,
-    catalog_uri: str,
+    settings: TiledSettings,
     tag_definitions_path: Path | None = None,
     generated_yaml_path: Path | None = None,
-    authn_uri: str | None = None,
-    provider: str | None = None,
 ) -> int:
     """Compile tags from user_office.db into the Tiled catalog.
 
@@ -316,11 +313,6 @@ def update_tiled(
     memory; generated_yaml_path, if given, also dumps them for inspection.
     """
     require_user_office_db(user_office_db_path)
-    if (authn_uri is None) != (provider is None):
-        raise typer.BadParameter(
-            "--authn-uri and --provider must be given together.",
-            param_hint="--authn-uri/--provider",
-        )
     tag_definitions_path = tag_definitions_path or get_default_tag_definitions_path()
     tag_definitions = build_generated_tag_definitions(
         user_office_db_path=user_office_db_path,
@@ -334,15 +326,13 @@ def update_tiled(
     logger.info(
         "Compiling %d tags into %s",
         len(tag_definitions["tags"]),
-        redact_database_uri(catalog_uri),
+        redact_database_uri(settings.catalog_uri),
     )
     asyncio.run(
         compile_into_catalog(
             tag_definitions=tag_definitions,
             user_office_db_path=user_office_db_path,
-            catalog_uri=catalog_uri,
-            authn_uri=authn_uri,
-            provider=provider,
+            settings=settings,
         )
     )
 
@@ -375,13 +365,21 @@ _PROPOSALS_BY_BL_URL = typer.Option(
     help="Proposals-by-beamline API base URL.",
 )
 _TIMEOUT = typer.Option(30.0, "--timeout", help="HTTP timeout in seconds.")
-_CATALOG_URI = typer.Option(
-    ...,
-    "--catalog-uri",
-    envvar="TILED_CATALOG_URI",
+_TILED_CONFIG = typer.Option(
+    None,
+    "--tiled-config",
+    envvar=TILED_CONFIG_ENV,
     help=(
-        "Tiled catalog database: a SQLite path (e.g. /app/data/catalog.db) "
-        "or a postgresql:// URI."
+        "Tiled server config file or directory. The catalog, authentication "
+        "database, provider and scopes are read from it unless given below."
+    ),
+)
+_CATALOG_URI = typer.Option(
+    None,
+    "--catalog-uri",
+    help=(
+        "Tiled catalog database (SQLite path or postgresql:// URI). "
+        "Default: catalog.uri from the tiled config."
     ),
 )
 _TAG_DEFINITIONS = typer.Option(
@@ -399,17 +397,18 @@ _GENERATED_YAML = typer.Option(
 _AUTHN_URI = typer.Option(
     None,
     "--authn-uri",
-    envvar="TILED_AUTHN_URI",
     help=(
-        "Tiled authentication database. With --provider, also compiles "
-        "'user:<id>' principal tags."
+        "Tiled authentication database, read for 'user:<id>' principal tags. "
+        "Default: database.uri from the tiled config."
     ),
 )
 _PROVIDER = typer.Option(
     None,
     "--provider",
-    envvar="TILED_PROVIDER",
-    help="Authentication provider name for principal tags.",
+    help=(
+        "Provider whose identities become 'user:<id>' tags. Default: "
+        "access_control.args.provider from the tiled config."
+    ),
 )
 
 
@@ -432,21 +431,19 @@ def _fetch(
 
 def _update(
     user_office_db: Path,
-    catalog_uri: str,
     tag_definitions: Path | None,
     generated_yaml: Path | None,
-    authn_uri: str | None,
-    provider: str | None,
+    settings: TiledSettings,
 ) -> None:
     tag_count = update_tiled(
         user_office_db_path=user_office_db,
-        catalog_uri=catalog_uri,
+        settings=settings,
         tag_definitions_path=tag_definitions,
         generated_yaml_path=generated_yaml,
-        authn_uri=authn_uri,
-        provider=provider,
     )
-    typer.echo(f"Compiled {tag_count} tags into {redact_database_uri(catalog_uri)}")
+    typer.echo(
+        f"Compiled {tag_count} tags into {redact_database_uri(settings.catalog_uri)}"
+    )
 
 
 @app.command("fetch")
@@ -469,27 +466,26 @@ def fetch_command(
 @app.command("update")
 def update_command(
     user_office_db: Path = _USER_OFFICE_DB,
-    catalog_uri: str = _CATALOG_URI,
     tag_definitions: Path | None = _TAG_DEFINITIONS,
     generated_yaml: Path | None = _GENERATED_YAML,
+    tiled_config: Path | None = _TILED_CONFIG,
+    catalog_uri: str | None = _CATALOG_URI,
     authn_uri: str | None = _AUTHN_URI,
     provider: str | None = _PROVIDER,
 ) -> None:
     """Compile access tags from user_office.db into the Tiled catalog."""
-    _update(
-        user_office_db,
-        catalog_uri,
-        tag_definitions,
-        generated_yaml,
-        authn_uri,
-        provider,
+    settings = resolve_tiled_settings(
+        tiled_config=tiled_config,
+        catalog_uri=catalog_uri,
+        authn_uri=authn_uri,
+        provider=provider,
     )
+    _update(user_office_db, tag_definitions, generated_yaml, settings)
 
 
 @app.command("sync")
 def sync_command(
     user_office_db: Path = _USER_OFFICE_DB,
-    catalog_uri: str = _CATALOG_URI,
     beamline: list[Beamline] = _BEAMLINE,
     sync_all: bool = _ALL,
     api_url: str = _API_URL,
@@ -497,6 +493,8 @@ def sync_command(
     timeout: float = _TIMEOUT,
     tag_definitions: Path | None = _TAG_DEFINITIONS,
     generated_yaml: Path | None = _GENERATED_YAML,
+    tiled_config: Path | None = _TILED_CONFIG,
+    catalog_uri: str | None = _CATALOG_URI,
     authn_uri: str | None = _AUTHN_URI,
     provider: str | None = _PROVIDER,
 ) -> None:
@@ -504,20 +502,20 @@ def sync_command(
 
     The catalog is not touched if the fetch fails.
     """
+    # Resolve first: a bad config should fail before a long fetch.
+    settings = resolve_tiled_settings(
+        tiled_config=tiled_config,
+        catalog_uri=catalog_uri,
+        authn_uri=authn_uri,
+        provider=provider,
+    )
     exit_code = _fetch(
         user_office_db, beamline, sync_all, api_url, proposals_by_bl_url, timeout
     )
     if exit_code != 0:
         typer.echo("Fetch failed; Tiled catalog not updated.", err=True)
         raise typer.Exit(exit_code)
-    _update(
-        user_office_db,
-        catalog_uri,
-        tag_definitions,
-        generated_yaml,
-        authn_uri,
-        provider,
-    )
+    _update(user_office_db, tag_definitions, generated_yaml, settings)
 
 
 def main() -> None:

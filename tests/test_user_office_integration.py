@@ -8,6 +8,7 @@ import yaml  # type: ignore[import-untyped]
 from tiled.access_control.access_tags import AccessTagsParser
 from tiled.server.settings import DatabaseSettings
 
+from splash_tiled.access_control.tiled_settings import resolve_tiled_settings
 from splash_tiled.access_control.update_tiled import (
     normalize_database_uri,
     update_tiled,
@@ -73,7 +74,11 @@ def test_live_user_office_sync_compiles_stub_entries(tmp_path: Path) -> None:
 
     update_tiled(
         user_office_db_path=esaf_db_path,
-        catalog_uri=catalog_uri,
+        settings=resolve_tiled_settings(
+            catalog_uri=catalog_uri,
+            authn_uri=str(tmp_path / "authn.db"),
+            provider="local",
+        ),
         tag_definitions_path=stub_path,
         generated_yaml_path=generated_yaml_path,
     )

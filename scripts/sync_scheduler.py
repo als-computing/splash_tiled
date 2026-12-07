@@ -57,7 +57,6 @@ def sync_once(
     user_office_db: Path,
     tags_template: Path,
     generated_tags_yaml: Path | None,
-    catalog_uri: str,
     api_url: str,
     beamlines: str,
 ) -> None:
@@ -85,10 +84,9 @@ def sync_once(
             str(tags_template),
             *debug_args,
         ],
+        # The catalog and authn databases come from the tiled config
+        # (TILED_CONFIG, inherited), keeping passwords out of argv.
         check=True,
-        # Pass the catalog URI by environment, not argv: argv is visible to
-        # anyone who can list processes, and the URI may hold a password.
-        env={**os.environ, "TILED_CATALOG_URI": catalog_uri},
     )
     typer.echo(f"[{utc_now()}] Sync finished — total {time.monotonic() - start:.1f}s")
 
@@ -129,14 +127,6 @@ def main(
             "nothing."
         ),
     ),
-    catalog_uri: str | None = typer.Option(
-        None,
-        "--catalog-uri",
-        help=(
-            "Tiled catalog database (SQLite path or postgresql:// URI). If "
-            "omitted, uses TILED_CATALOG_URI (default: /app/data/catalog.db)."
-        ),
-    ),
 ) -> None:
     cron_expr = resolve_cron_expression(get_env("SYNC_CRON", ""))
     sync_kwargs = {
@@ -152,8 +142,6 @@ def main(
         ),
         "generated_tags_yaml": generated_tags_yaml
         or (Path(value) if (value := get_env("GENERATED_TAGS_YAML", "")) else None),
-        "catalog_uri": catalog_uri
-        or get_env("TILED_CATALOG_URI", "/app/data/catalog.db"),
         "api_url": get_env(
             "API_URL",
             "https://als-esaf.als.lbl.gov/EsafInformation/GetEsaf",
