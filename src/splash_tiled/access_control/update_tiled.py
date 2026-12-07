@@ -17,6 +17,10 @@ Every option can also be set by environment variable.
 import asyncio
 import logging
 import sqlite3
+import time
+import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +51,24 @@ from splash_tiled.access_control.user_office import (
 from splash_tiled.access_control.user_office import run as fetch_user_office
 
 logger = logging.getLogger(__name__)
+
+LOG_FORMAT = "%(asctime)s %(levelname)-7s %(message)s"
+
+
+@contextmanager
+def log_step(label: str, detail: str = "") -> Iterator[None]:
+    """Log the start of a step (with detail) and how long it took."""
+    logger.info("%s%s...", label, f" {detail}" if detail else "")
+    start = time.monotonic()
+    yield
+    logger.info("%s done in %.1fs", label, time.monotonic() - start)
+
+
+def _log_warning(message, category, filename, lineno, file=None, line=None):
+    """Send warnings (e.g. from tiled) to the log as one plain line."""
+    logger.warning("%s", message)
+
+
 app = typer.Typer(
     help="Fetch User Office data and compile it into Tiled's access tags.",
     no_args_is_help=True,
@@ -124,6 +146,7 @@ def build_generated_tag_definitions(
         for name, value in template_tags.items()
         if name not in generated_names
     }
+    template_tag_count = len(generated_tags)
 
     all_beamlines_with_staff = set(esaf_ids_by_beamline) | set(beamline_staff_groups)
     for beamline_name in all_beamlines_with_staff:
@@ -187,6 +210,15 @@ def build_generated_tag_definitions(
             "auto_tags": proposal_auto_tags_processed,
         }
 
+    logger.info(
+        "Generated %d tags: %d ESAFs and %d proposals (raw + processed each), "
+        "%d beamline staff tags, %d template tags",
+        len(generated_tags),
+        len(esaf_friendly_id_set),
+        len(proposal_friendly_id_set),
+        len(all_beamlines_with_staff),
+        template_tag_count,
+    )
     return {
         "roles": template.get("roles") or {},
         "tags": generated_tags,
@@ -221,6 +253,12 @@ def generate_tag_definitions_yaml(
 
 def build_group_parser(user_office_db_path: Path):
     groups = load_user_office_groups(user_office_db_path)
+    logger.info(
+        "Loaded %d groups (%d distinct members) from %s",
+        len(groups),
+        len({member for members in groups.values() for member in members}),
+        user_office_db_path,
+    )
 
     def group_parser(groupname):
         return groups.get(groupname, [])
@@ -289,11 +327,26 @@ async def compile_into_catalog(
         # A 'user:<id>' tag for every principal tiled has seen log in, so
         # data can be tagged to a single user. tiled warns and loads none if
         # the authn database is not initialized yet (no one has logged in).
-        await compiler.load_principal_tags()
+        with log_step(
+            "Loading principal tags",
+            f"for provider {settings.provider!r} from "
+            f"{redact_database_uri(settings.authn_uri)}",
+        ):
+            await compiler.load_principal_tags()
+        logger.info("Loaded %d principal tags", len(compiler.principal_tags))
         # tiled's own update binds every tag into one statement, which
         # overflows driver parameter limits at ALS scale.
-        with batched_tag_updates():
+        with (
+            log_step("Compiling", f"into {redact_database_uri(settings.catalog_uri)}"),
+            batched_tag_updates(),
+        ):
             await compiler.compile()
+        logger.info(
+            "Compiled %d tags (%d public), %d with owners",
+            len(compiler.compiled_tags),
+            len(compiler.compiled_public),
+            len(compiler.compiled_tag_owners),
+        )
     finally:
         # Engines are pooled per settings and bound to this event loop; dispose
         # them so a later asyncio.run() in the same process starts clean.
@@ -314,20 +367,27 @@ def update_tiled(
     """
     require_user_office_db(user_office_db_path)
     tag_definitions_path = tag_definitions_path or get_default_tag_definitions_path()
-    tag_definitions = build_generated_tag_definitions(
-        user_office_db_path=user_office_db_path,
-        tag_definitions_path=tag_definitions_path,
+    start = time.monotonic()
+    logger.info(
+        "Updating Tiled access tags: catalog %s, authn %s, provider %r, " "%d scopes",
+        redact_database_uri(settings.catalog_uri),
+        redact_database_uri(settings.authn_uri),
+        settings.provider,
+        len(settings.scopes),
     )
+    with log_step(
+        "Generating tag definitions",
+        f"from {user_office_db_path} and {tag_definitions_path.name}",
+    ):
+        tag_definitions = build_generated_tag_definitions(
+            user_office_db_path=user_office_db_path,
+            tag_definitions_path=tag_definitions_path,
+        )
 
     if generated_yaml_path is not None:
         written = write_tag_definitions_yaml(tag_definitions, generated_yaml_path)
         logger.info("Wrote generated tag definitions to %s", written)
 
-    logger.info(
-        "Compiling %d tags into %s",
-        len(tag_definitions["tags"]),
-        redact_database_uri(settings.catalog_uri),
-    )
     asyncio.run(
         compile_into_catalog(
             tag_definitions=tag_definitions,
@@ -335,6 +395,7 @@ def update_tiled(
             settings=settings,
         )
     )
+    logger.info("Update finished in %.1fs", time.monotonic() - start)
 
     return len(tag_definitions["tags"])
 
@@ -519,7 +580,10 @@ def sync_command(
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO)
+    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
+    # Route warnings (e.g. tiled's "authentication database is not
+    # initialized" or retained tags) into the log with a timestamp.
+    warnings.showwarning = _log_warning
     app()
 
 
