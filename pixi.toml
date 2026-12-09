@@ -11,10 +11,14 @@ dev = { features = ["bl733", "bl11012", "dev"] }
 [dependencies]
 python = "3.13.*"
 pip = "*"
-# Same Tiled as the Containerfile base image (also the minimum for bl11012).
-tiled = "==0.2.15"
+# Same Tiled as the Containerfile base image.
+tiled = "==0.2.23"
 # Tiled's server needs it; SQLAlchemy 2.1 no longer pulls it in on conda-forge.
 greenlet = "*"
+# Tiled 0.2.23's client uses httpx2; Starlette's TestClient, behind
+# Context.from_app, only accepts httpx2 objects from 1.2.0 on. Tiled does not
+# declare this, so without the floor pixi can keep an older Starlette.
+starlette = ">=1.2"
 httpx = "*"
 typer = "*"
 pyyaml = "*"

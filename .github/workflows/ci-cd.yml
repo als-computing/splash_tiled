@@ -51,9 +51,9 @@ jobs:
     strategy:
       matrix:
         python-version: ["3.12"]
-        # 0.2.15 is both the minimum in pyproject.toml and the Containerfile's
-        # base image; "latest" is what an unpinned install resolves to.
-        tiled-version: ["0.2.15", "latest"]
+        # 0.2.23 is the Containerfile's base image; "latest" is what an
+        # unpinned install resolves to.
+        tiled-version: ["0.2.23", "latest"]
 
     steps:
     - uses: actions/checkout@v4
