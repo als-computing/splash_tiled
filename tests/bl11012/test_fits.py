@@ -4,7 +4,7 @@ import pytest_asyncio
 from tiled.client import Context, from_context
 from tiled.client.register import register
 from tiled.server.app import build_app_from_config
-from tiled.utils import safe_json_dump
+from tiled.utils import ensure_uri, safe_json_dump
 
 from splash_tiled.bl11012.adapters.fits import MAX_TABLE_ROWS, FITSAdapter
 from tests.bl11012.samples import SAMPLE_FITS_DATA, base_primary_header, fits, make_fits
@@ -14,7 +14,7 @@ FITS_MIMETYPE = "application/fits"
 
 
 def _read(path):
-    return FITSAdapter(f"file://{path}")
+    return FITSAdapter(ensure_uri(path))
 
 
 # --- Direct adapter behaviour -------------------------------------------------
@@ -96,7 +96,7 @@ def test_fits_raises_when_no_image_data(tmp_path):
 
 def test_fits_caller_metadata_overrides_file_cards(tmp_path):
     adapter = FITSAdapter(
-        f"file://{make_fits(tmp_path)}", metadata={"FLAG": False, "extra": 1}
+        ensure_uri(make_fits(tmp_path)), metadata={"FLAG": False, "extra": 1}
     )
     metadata = adapter.metadata()
     assert metadata["FLAG"] is False
@@ -157,3 +157,25 @@ async def test_fits_server_metadata_includes_header_fields(fits_client):
 async def test_fits_server_node_carries_spec(fits_client):
     specs = fits_client["scan_name"].specs
     assert any(spec.name == "als-bl11012-fits" for spec in specs)
+
+
+def test_fits_images_extension_wins_even_when_not_2d(tmp_path):
+    """A 3-D 'Images' frame must not be passed over for a 2-D decoy HDU."""
+    cube = np.arange(18, dtype=np.uint16).reshape(2, 3, 3)
+    adapter = _read(make_fits(tmp_path, include_decoy=True, image_data=cube))
+    assert adapter.metadata()["image_hdu"]["EXTNAME"] == "Images"
+    np.testing.assert_array_equal(adapter.read(), cube)
+
+
+def test_fits_card_comments_keep_units(tmp_path):
+    path = make_fits(
+        tmp_path, primary_cards={"HIERARCH Beamline Energy": (270.0, "[eV] Motor")}
+    )
+    metadata = _read(path).metadata()
+    assert metadata["Beamline Energy"] == 270.0
+    assert metadata["comments"]["Beamline Energy"] == "[eV] Motor"
+    assert metadata["comments"]["EPU Polarization"] == "Counts"
+    assert "FLAG" not in metadata["comments"]  # cards without a comment are left out
+    assert "COMMENT" not in metadata["comments"]
+    assert metadata["image_hdu"]["comments"]["BITPIX"] == "array data type"
+    assert "BZERO" not in metadata["image_hdu"]["comments"]  # written without one

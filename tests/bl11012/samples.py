@@ -5,18 +5,22 @@ BINTABLE, and the frame in an IMAGE extension named ``Images`` with BZERO
 rescaling) without needing the real 33 MB files.
 """
 
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
+
+if TYPE_CHECKING:
+    from astropy.io.fits import Header
 
 fits = pytest.importorskip("astropy.io.fits")
 
 SAMPLE_FITS_DATA = np.array([[0, 1, 65535], [10, 20, 30], [1, 2, 3]], dtype=np.uint16)
 
 
-def base_primary_header():
+def base_primary_header() -> "Header":
     """Primary header with HIERARCH, boolean, undefined and COMMENT cards."""
     header = fits.Header()
     header["HIERARCH EPU Polarization"] = (100.0, "Counts")
@@ -35,11 +39,18 @@ def make_fits(
     include_decoy: bool = True,
     include_izeros: bool = True,
     izeros_values: Sequence[float] = (1.1, 2.2, 3.3, 4.4),
-    image_data: Optional[np.ndarray] = None,
+    image_data: np.ndarray | None = None,
+    primary_cards: Mapping[str, Any] | None = None,
 ) -> Path:
-    """Write a FITS file shaped like an ALS CCD frame and return its path."""
+    """Write a FITS file shaped like an ALS CCD frame and return its path.
+
+    ``primary_cards`` adds or overrides primary-header cards, e.g. a per-frame
+    ``{"HIERARCH Beamline Energy": 270.0}``.
+    """
     primary = fits.PrimaryHDU()
     primary.header.update(base_primary_header())
+    for keyword, value in (primary_cards or {}).items():
+        primary.header[keyword] = value
 
     hdus = [primary]
     if include_decoy:
@@ -66,3 +77,30 @@ def make_fits(
     path = tmp_path / filename
     fits.HDUList(hdus).writeto(path, overwrite=True)
     return path
+
+
+def make_fits_sequence(
+    tmp_path: Path,
+    *,
+    name: str = "scan-",
+    energies: Sequence[float] = (270.0, 280.0, 290.0),
+    width: int = 5,
+) -> list[Path]:
+    """Write one frame per energy as ``<name>00000.fits``, ``<name>00001.fits``...
+
+    Frame ``i`` holds ``SAMPLE_FITS_DATA + i`` and an ``Izeros`` table of
+    ``[i, i + 0.5]``, so every frame is distinguishable.
+    """
+    paths = []
+    for i, energy in enumerate(energies):
+        paths.append(
+            make_fits(
+                tmp_path,
+                filename=f"{name}{i:0{width}d}.fits",
+                include_decoy=False,
+                image_data=(SAMPLE_FITS_DATA + i).astype(np.uint16),
+                izeros_values=(i, i + 0.5),
+                primary_cards={"HIERARCH Beamline Energy": energy},
+            )
+        )
+    return paths
