@@ -81,6 +81,10 @@ docs/
 *.sqlite3
 tag_definitions.generated.yml
 
-# Local sample data
-fits_test/
+# Local environments and data (keep the build context small)
 .pixi/
+data/
+tags/
+
+# graphify knowledge graph (generated)
+graphify-out/

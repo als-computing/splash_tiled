@@ -1,11 +1,17 @@
+import asyncio
 import sqlite3
 from pathlib import Path
 
 import httpx
 import pytest
 import yaml  # type: ignore[import-untyped]
+from tiled.access_control.access_tags import AccessTagsParser
+from tiled.server.settings import DatabaseSettings
 
-from splash_tiled.access_control.tiled_tags import compile_tags
+from splash_tiled.access_control.update_tiled import (
+    normalize_database_uri,
+    update_tiled,
+)
 from splash_tiled.access_control.user_office import (
     DEFAULT_API_URL,
     ensure_schema,
@@ -19,18 +25,15 @@ from splash_tiled.access_control.user_office import (
 
 @pytest.mark.user_office
 def test_live_user_office_sync_compiles_stub_entries(tmp_path: Path) -> None:
-    """Hit the live User Office API, sync ESAFs and beamline staff, compile tags, and verify the compiled DB.
+    """Hit the live User Office API, sync ESAFs and beamline staff, compile tags into a Tiled catalog, and verify it.
 
     Fetches real ESAF records for beamline 12.3.2 and the full beamline-staff
-    payload, writes them into a fresh SQLite DB, then runs compile_tags against
+    payload, writes them into a fresh SQLite DB, then runs update_tiled against
     the repo's tag_definitions_stub.yaml.  Asserts that:
 
-    - The compiled DB contains a 'data_admin' tag matching the stub definition.
-    - All scopes declared for the 'facility_admin' and 'facility_user' roles in
-      the stub are present in the compiled scopes table.
+    - The catalog defines a 'data_admin' tag.
     - Every user listed under 'data_admin' in the stub has been granted at least
-      the full set of 'facility_admin' scopes in the compiled tags_users_scopes
-      table.
+      the full set of 'facility_admin' scopes on it.
 
     Skipped automatically if the User Office API is unreachable.
     """
@@ -43,9 +46,9 @@ def test_live_user_office_sync_compiles_stub_entries(tmp_path: Path) -> None:
         / "tag_definitions_stub.yaml"
     )
 
-    esaf_db_path = tmp_path / "esafs.db"
+    esaf_db_path = tmp_path / "user_office.db"
     generated_yaml_path = tmp_path / "tag_definitions.generated.yml"
-    compiled_db_path = tmp_path / "compiled_tags.db"
+    catalog_uri = str(tmp_path / "catalog.db")
 
     beamline = "12.3.2"
     with httpx.Client(timeout=30.0, follow_redirects=True) as client:
@@ -68,11 +71,11 @@ def test_live_user_office_sync_compiles_stub_entries(tmp_path: Path) -> None:
             synced_at="2026-04-28T00:00:00+00:00",
         )
 
-    compile_tags(
-        output_sqlite_path=compiled_db_path,
-        esaf_db_path=esaf_db_path,
+    update_tiled(
+        user_office_db_path=esaf_db_path,
+        catalog_uri=catalog_uri,
         tag_definitions_path=stub_path,
-        generated_tag_definitions_path=generated_yaml_path,
+        generated_yaml_path=generated_yaml_path,
     )
 
     stub = yaml.safe_load(stub_path.read_text(encoding="utf-8"))
@@ -83,32 +86,16 @@ def test_live_user_office_sync_compiles_stub_entries(tmp_path: Path) -> None:
     facility_admin_scopes = set(
         ((stub.get("roles") or {}).get("facility_admin") or {}).get("scopes", [])
     )
-    facility_user_scopes = set(
-        ((stub.get("roles") or {}).get("facility_user") or {}).get("scopes", [])
-    )
 
-    with sqlite3.connect(compiled_db_path) as connection:
-        cursor = connection.cursor()
+    async def scopes_for(tag: str, user: str) -> set[str]:
+        parser = AccessTagsParser()
+        await parser.connect(DatabaseSettings(uri=normalize_database_uri(catalog_uri)))
+        try:
+            assert await parser.is_tag_defined(tag)
+            return {str(scope) for scope in await parser.get_scopes_from_tag(tag, user)}
+        finally:
+            await parser._engine.dispose()
 
-        cursor.execute("SELECT id FROM tags WHERE name = 'data_admin'")
-        data_admin_row = cursor.fetchone()
-        assert data_admin_row is not None
-        data_admin_tag_id = data_admin_row[0]
-
-        cursor.execute("SELECT name FROM scopes")
-        all_scopes = {row[0] for row in cursor.fetchall()}
-        assert facility_admin_scopes.issubset(all_scopes)
-        assert facility_user_scopes.issubset(all_scopes)
-
-        for user_name in data_admin_users:
-            cursor.execute(
-                """
-                SELECT s.name FROM tags_users_scopes tus
-                JOIN users u ON u.id = tus.user_id
-                JOIN scopes s ON s.id = tus.scope_id
-                WHERE tus.tag_id = ? AND u.name = ?
-                """,
-                (data_admin_tag_id, user_name),
-            )
-            user_scopes = {row[0] for row in cursor.fetchall()}
-            assert facility_admin_scopes.issubset(user_scopes)
+    for user_name in data_admin_users:
+        user_scopes = asyncio.run(scopes_for("data_admin", user_name))
+        assert facility_admin_scopes.issubset(user_scopes)
