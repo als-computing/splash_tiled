@@ -188,6 +188,75 @@ The application can be configured through environment variables:
 - `TILED_SERVER_ENABLE_ORIGINS`: Configure CORS origins
 - `PYTHONPATH`: Python module search path
 
+## Beamline Adapters
+
+Beamline-specific Tiled adapters live in `src/splash_tiled/bl<NNN>/adapters/`. Each beamline
+has a pip extra for its file-format dependencies, and its mimetypes are mapped in
+`tiled_config/config.yaml`.
+
+| Beamline | Extra | File types | Adapter |
+|---|---|---|---|
+| 7.3.3 (SAXS/WAXS) | `bl733` | `.edf`, `.gb` | `EDFAdapter`, `GeneralBinaryPilatus2MAdapter` |
+| 11.0.1.2 (RSoXS) | `bl11012` | `.fits`, numbered `.fits` series | `FITSAdapter`, `FITSSequenceAdapter` |
+
+```bash
+pip install -e ".[bl733,bl11012]"
+```
+
+### Registering BL11.0.1.2 data
+
+The `bl11012` extra requires Tiled 0.2.15 or later.
+
+BL11.0.1.2 writes one FITS file per frame (`<scan>-00000.fits`, `<scan>-00001.fits`, ...).
+To register each scan as one `(frames, rows, cols)` array, the way Tiled groups TIFF
+sequences, pass the FITS walker to `tiled register`. Register each data directory under its
+own prefix below `/bl11012`:
+
+```bash
+tiled register <server> /path/to/2016-03-13 \
+  --prefix /bl11012/2016-03-13 \
+  --api-key "$TILED_API_KEY" \
+  --verbose \
+  --walker splash_tiled.bl11012.adapters.fits:group_fits_sequences \
+  --ext '.fits=application/fits' \
+  --adapter 'application/fits=splash_tiled.bl11012.adapters.fits:FITSAdapter' \
+  --adapter 'multipart/related;type=application/fits=splash_tiled.bl11012.adapters.fits:FITSSequenceAdapter'
+```
+
+**Each run replaces everything under its `--prefix`.** `tiled register` deletes the
+prefix's existing entries, then registers what is in the directory now. The files on disk
+are never modified. In practice:
+
+- Re-running the command for a directory refreshes it. Scans or frames removed from disk
+  disappear from the catalog.
+- Directories registered under different prefixes (`/bl11012/2016-03-13` and
+  `/bl11012/2016-03-14`) do not affect each other.
+- Registering into a shared parent prefix such as `/bl11012` removes every directory
+  registered below it. Without `--prefix`, the target is the catalog root, so **the whole
+  catalog, including other beamlines, is replaced.**
+
+How scans are registered:
+
+- **Grouping.** As in Tiled's TIFF grouping, files named `<name><digits>.fits` that share
+  `<name>` become one sequence node (`JB_D20_32272-00001.fits`, `scan_00001.fits`). Frames
+  are ordered by number, so `scan-2` comes before `scan-10`; ties such as `scan-1` and
+  `scan-01` are ordered by file name. The exception is a number that is an acquisition
+  time, MMDDhhmmss: those files are grouped only if the scan sidecar `<name>AI.txt` is in
+  the same directory. Snapshots (`Captured Image 0313174921.fits`) have no sidecar, so each
+  is registered as its own node with `FITSAdapter`, like every other FITS file without a
+  trailing number. Without `--walker`, every frame becomes its own 2-D node instead.
+- **Keys.** Sequence keys follow Tiled's TIFF grouping (`JB_D20_32272-00001.fits` gives
+  `JB_D20_32272-`), except that trailing whitespace is removed, because Tiled's web UI
+  cannot open a key that ends in a space. Single files keep their name without the
+  extension (`Captured Image 0313174921`).
+- **Metadata.** Values that are the same in every frame are stored once; values that change
+  (energy, polarization, timestamps) are listed per frame under `frames`. Card comments,
+  which carry the units (`[eV] Motor`), are under `comments`. Each frame's `Izeros` table is
+  under `frames.extensions.Izeros.data`, with its row count under `rows` when that varies.
+- **Unreadable frames.** If any frame of a scan cannot be read, the whole scan is skipped
+  rather than registered with a gap. With `--verbose`, the log shows each grouped and
+  skipped scan.
+
 ## User Office Sync
 
 `update-tiled` loads ESAFs, proposals and beamline staff from the ALS User
