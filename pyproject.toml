@@ -38,6 +38,8 @@ bl733 = [
 ]
 bl11012 = [
   "astropy>=6",
+  # FITSSequenceAdapter uses FileSequenceAdapter._read_one/_map_read (0.2.15+).
+  "tiled>=0.2.15",
 ]
 dev = [
   "flake8",
@@ -49,7 +51,7 @@ dev = [
   "pytest-asyncio",
   "fabio",
   "astropy>=6",
-  "tiled[server]>=0.2.8"
+  "tiled[server]>=0.2.15"
 ]
 
 [project.urls]

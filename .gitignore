@@ -189,3 +189,6 @@ ehthumbs.db
 tag_definitions.generated.yml
 data/
 tags/
+
+# Local BL11.0.1.2 sample frames (33 MB each); never commit or bake into images
+fits_test/

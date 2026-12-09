@@ -80,3 +80,7 @@ docs/
 
 *.sqlite3
 tag_definitions.generated.yml
+
+# Local sample data
+fits_test/
+.pixi/

@@ -11,7 +11,10 @@ dev = { features = ["bl733", "bl11012", "dev"] }
 [dependencies]
 python = "3.13.*"
 pip = "*"
-tiled = "*"
+# Same Tiled as the Containerfile base image (also the minimum for bl11012).
+tiled = "==0.2.15"
+# Tiled's server needs it; SQLAlchemy 2.1 no longer pulls it in on conda-forge.
+greenlet = "*"
 httpx = "*"
 typer = "*"
 pyyaml = "*"
