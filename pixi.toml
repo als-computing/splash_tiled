@@ -32,6 +32,16 @@ pytest = ">=9.0.3,<10"
 pytest-cov = "*"
 pytest-asyncio = "*"
 graphifyy = ">=0.9.126,<0.10"
+bluesky = "*"
+bluesky-tiled-plugins = "==2.0.16"
+h5py = "*"
+hdf5plugin = "*"
+ophyd = "*"
+pyzmq = "*"
+httpx2 = ">=2.6"
+
+[feature.dev.tasks]
+try-frame-upload = "dev/frame_upload/run.sh"
 
 [feature.bl733.dependencies]
 fabio = "*"

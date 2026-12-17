@@ -214,6 +214,96 @@ tables:
 
 See [TAGS.md](TAGS.md) for how tags are generated and for the `access` CLI.
 
+## Frame Uploader
+
+`frame-uploader` copies detector frames to Tiled as they are written, so that
+workflows do not have to wait for files to be synced to central storage. It is
+for Bluesky step scans where each event is one frame.
+
+```
+RunEngine -> Publisher -> 0MQ proxy -> frame-uploader -> Tiled
+                                             ^
+                          areaDetector HDF5 file (local disk)
+```
+
+To try it locally with a simulated scan, see
+[dev/frame_upload](dev/frame_upload/README.md).
+
+Install it on a beamline machine that can read the HDF5 files at the paths
+given in the Bluesky documents:
+
+```bash
+pip install "splash_tiled[frame-upload]"
+```
+
+Start Bluesky's 0MQ proxy and the uploader, each as its own process. The queue
+file must be on a local disk:
+
+```bash
+bluesky-0MQ-proxy --in-address 127.0.0.1:5577 --out-address 127.0.0.1:5578
+
+export TILED_API_KEY=...
+frame-uploader run \
+   --zmq-address tcp://localhost:5578 \
+   --queue /var/lib/frame-uploader/queue.db \
+   --tiled-uri https://tiled.example.org
+```
+
+Then publish documents from the Bluesky session:
+
+```python
+from bluesky.callbacks.zmq import Publisher
+
+RE.subscribe(Publisher("localhost:5577"))
+```
+
+To log in with a Keycloak service account instead of an API key, unset
+`TILED_API_KEY` and set:
+
+```bash
+export TILED_OIDC_TOKEN_URL=https://keycloak.example.org/realms/<realm>/protocol/openid-connect/token
+export TILED_OIDC_CLIENT_ID=frame-uploader
+export TILED_OIDC_CLIENT_SECRET=...
+```
+
+The uploader then uses short-lived access tokens and renews them itself. This
+needs:
+
+- **Tiled**: `ProxiedOIDCAuthenticator`, set up for the same Keycloak realm.
+- **Keycloak client**: client authentication and service accounts turned on.
+- **Access token**: `aud` includes the audience set in Tiled, and `scope`
+  includes `read:metadata`, `read:data`, `write:metadata`, `write:data` and
+  `create:node`. Set `TILED_OIDC_SCOPE` if those are optional scopes of the client.
+- **Access tags**: Tiled knows the account by the token's `sub` (a UUID), so tag
+  definitions must use that. It needs write access to the container that runs go
+  into, as well as to the tags on the runs.
+
+Requirements:
+
+- **areaDetector**: if one HDF5 file holds the whole scan, turn on SWMR mode in
+  the HDF5 plugin and flush every frame. Otherwise frames cannot be read until
+  the file is closed. One file per frame works without SWMR.
+- **Tiled**: `writable_storage` needs a SQL database as well as a directory,
+  because scalar readings are stored as a table.
+
+Keep the uploader running during scans. 0MQ does not store messages, so documents
+published while it is down are lost. It then logs an error at the end of the run
+if events are missing, and ignores runs whose start it missed. To rule this out,
+subscribe `splash_tiled.frame_upload.QueueCallback(queue_path)` to the RunEngine
+instead of `Publisher`, on the same machine, and omit `--zmq-address`.
+
+Keep the proxy's ports private to the beamline: anyone who can reach them can
+publish documents.
+
+If Tiled is unreachable, documents wait in the queue and uploads resume where
+they stopped, including after a restart. A run with another kind of problem,
+such as a frame that never becomes readable, is set aside so that later runs
+continue. `frame-uploader failed` lists those runs and `frame-uploader retry`
+retries them. The HDF5 files must still be there when their frames are sent.
+
+Access tags come from `tiled_access_tags` in the start document, or from
+`--access-tag` if it is absent.
+
 ## Contributing
 
 1. Fork the repository
