@@ -1,0 +1,27 @@
+authentication:
+  # Lets you browse http://localhost:8010 without logging in. Writing still
+  # requires a token.
+  allow_anonymous_access: true
+  secret_keys: ["local-development-only-not-a-real-secret"]
+  providers:
+    - provider: keycloak
+      authenticator: tiled.authenticators:ProxiedOIDCAuthenticator
+      args:
+        audience: tiled
+        client_id: tiled
+        device_flow_client_id: tiled
+        well_known_uri: http://keycloak:8080/realms/als/.well-known/openid-configuration
+        scopes: ["read:metadata", "read:data", "write:metadata", "write:data", "create:node"]
+
+# There is no access policy here, so access tags are not tested by this setup.
+
+database:
+  uri: sqlite:////tmp/authn.db
+  init_if_not_exists: true
+
+catalog:
+  uri: sqlite:////tmp/catalog.db
+  init_if_not_exists: true
+  writable_storage:
+    - /tmp/data
+    - sqlite:////tmp/tables.db
