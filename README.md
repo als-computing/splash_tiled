@@ -308,6 +308,34 @@ tags. The field is `tiled_access_tags` unless set with `--access-tags-field` or
 warning is logged. With Tiled's tag policy, only the uploader's own account can
 then see it.
 
+### Monitoring
+
+The uploader sends traces and metrics with OpenTelemetry if an OTLP endpoint
+(HTTP, usually port 4318) is set. Without one, telemetry is off:
+
+```bash
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
+export OTEL_RESOURCE_ATTRIBUTES=beamline=7.3.3   # optional, added to everything
+```
+
+The other standard `OTEL_*` variables apply. For example, `OTEL_SERVICE_NAME`
+(default `frame-uploader`), `OTEL_TRACES_SAMPLER=traceidratio` with
+`OTEL_TRACES_SAMPLER_ARG=0.1` to keep a tenth of the traces during fast scans, or
+`OTEL_METRICS_EXPORTER=none` to send only traces.
+
+Each queued document becomes a trace named `process <document>`, tagged with
+`bluesky.run.uid`. For an event with a frame, it has `wait for frame` and
+`upload frame` spans. Metrics, all prefixed `frame_uploader.`:
+
+| Metric | What it shows |
+|---|---|
+| `queue.lag` | Age of the oldest waiting document: how far behind Tiled is |
+| `queue.pending`, `runs.failed` | Documents waiting, and runs set aside |
+| `documents.processed` | Writes to Tiled by `outcome`: `ok`, `retry` (Tiled unavailable) or `failed` |
+| `documents.received`, `documents.ignored`, `events.missing` | What arrived over 0MQ, and what was lost or refused |
+| `document.queue_time` | Time from queued to written in Tiled |
+| `frame.wait_time`, `frame.upload_time`, `frame.bytes` | Waiting for the HDF5 file, sending to Tiled, and volume, by stream and data key |
+
 ## Contributing
 
 1. Fork the repository

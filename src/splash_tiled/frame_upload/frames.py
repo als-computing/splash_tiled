@@ -14,19 +14,20 @@ class FrameNotReady(Exception):
 
 
 def read_frame(path: Path, dataset: str, index: int) -> np.ndarray | None:
-    """Return frame ``index`` with shape (1, height, width), or None if not there.
+    """Return frame ``index`` with a leading axis of length 1, or None if not there.
 
-    The file must be closed, or open for writing in SWMR mode.
+    The dataset's first axis counts frames, so a frame is whatever is left: an
+    image, a waveform, or a single value such as a detector's sum. The file must
+    be closed, or open for writing in SWMR mode.
     """
     try:
         with h5py.File(path, "r", swmr=True) as file:
             if dataset not in file:
                 return None
             data = file[dataset]
-            if data.ndim != 3:
+            if data.ndim == 0:
                 raise ValueError(
-                    f"{path}:{dataset} has shape {data.shape}; "
-                    "expected (frames, height, width)"
+                    f"{path}:{dataset} is a single value; expected one per frame"
                 )
             if index >= data.shape[0] or not _is_written(data, index):
                 return None
@@ -43,13 +44,14 @@ def _is_written(data: h5py.Dataset, index: int) -> bool:
     """
     if data.chunks is None:
         return True
-    depth, height, width = data.chunks
+    depth, *frame_chunks = data.chunks
+    corners = itertools.product(
+        *(range(0, size, chunk) for size, chunk in zip(data.shape[1:], frame_chunks))
+    )
     return all(
-        data.id.get_chunk_info_by_coord((index - index % depth, y, x)).byte_offset
+        data.id.get_chunk_info_by_coord((index - index % depth, *corner)).byte_offset
         is not None
-        for y, x in itertools.product(
-            range(0, data.shape[1], height), range(0, data.shape[2], width)
-        )
+        for corner in corners
     )
 
 

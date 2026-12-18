@@ -9,6 +9,8 @@ from typing import Any
 
 import zmq
 
+from splash_tiled.frame_upload import telemetry
+
 logger = logging.getLogger(__name__)
 
 STOP_CHECK_MILLISECONDS = 100
@@ -75,5 +77,6 @@ def listen(
                 _, name, doc = decode(message)
             except Exception:
                 logger.exception("Ignored a message that is not a Bluesky document")
+                telemetry.documents_ignored.add(1, {"reason": "undecodable"})
                 continue
             callback(name, doc)

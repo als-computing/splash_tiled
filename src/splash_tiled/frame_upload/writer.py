@@ -7,6 +7,7 @@ with the events in a table named ``internal``.
 
 import logging
 import math
+import time
 from collections import Counter
 from typing import Any, Callable
 
@@ -25,6 +26,7 @@ from tiled.structures.core import Spec, StructureFamily
 from tiled.structures.data_source import DataSource
 from tiled.utils import path_from_uri
 
+from splash_tiled.frame_upload import telemetry
 from splash_tiled.frame_upload.frames import wait_for_frame
 
 logger = logging.getLogger(__name__)
@@ -321,14 +323,31 @@ class FrameRunWriter(DocumentRouter):
             return
 
         dataset = resource["parameters"]["dataset"]
-        frame = wait_for_frame(
-            path_from_uri(resource["uri"]),
-            dataset,
-            start - offset,
-            self._frame_timeout,
-        )
+        attributes = {"bluesky.stream": name, "bluesky.data_key": key}
+        started = time.monotonic()
+        with telemetry.tracer.start_as_current_span(
+            "wait for frame", attributes={**attributes, "frame.index": position}
+        ):
+            frame = wait_for_frame(
+                path_from_uri(resource["uri"]),
+                dataset,
+                start - offset,
+                self._frame_timeout,
+            )
+        readable = time.monotonic()
         metadata = {"source_uri": resource["uri"], "source_dataset": dataset}
-        self._streams[name].write_block(key, position, frame, metadata)
+        with telemetry.tracer.start_as_current_span(
+            "upload frame",
+            attributes={
+                **attributes,
+                "frame.index": position,
+                "frame.bytes": frame.nbytes,
+            },
+        ):
+            self._streams[name].write_block(key, position, frame, metadata)
+        telemetry.frame_wait_time.record(readable - started, attributes)
+        telemetry.frame_upload_time.record(time.monotonic() - readable, attributes)
+        telemetry.frame_bytes.add(frame.nbytes, attributes)
         logger.info("Uploaded frame %d of %s/%s", position, name, key)
 
     def stop(self, doc: dict[str, Any]) -> None:

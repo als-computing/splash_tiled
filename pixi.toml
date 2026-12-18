@@ -39,9 +39,14 @@ hdf5plugin = "*"
 ophyd = "*"
 pyzmq = "*"
 httpx2 = ">=2.6"
+opentelemetry-api = "*"
+opentelemetry-sdk = "*"
+opentelemetry-exporter-otlp-proto-http = "*"
+opentelemetry-instrumentation-httpx = ">=0.65b0"
 
 [feature.dev.tasks]
 try-frame-upload = "dev/frame_upload/run.sh"
+frame-uploader = { cmd = "python -m splash_tiled.frame_upload.uploader", env = { PYTHONPATH = "$PIXI_PROJECT_ROOT/src" } }
 
 [feature.bl733.dependencies]
 fabio = "*"

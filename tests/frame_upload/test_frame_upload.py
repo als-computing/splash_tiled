@@ -22,7 +22,9 @@ from splash_tiled.frame_upload.uploader import Uploader, lock_queue
 from splash_tiled.frame_upload.writer import RunSession
 
 DATASET = "/entry/data/data"
+SUM_DATASET = "/entry/sum"
 FRAMES = np.random.default_rng(0).integers(1, 60000, (5, 32, 48), dtype="uint16")
+SUMS = FRAMES.sum(axis=(1, 2), dtype="uint64")
 
 
 @pytest.fixture
@@ -51,13 +53,15 @@ def callback(tmp_path, queue):
     return QueueCallback(tmp_path / "queue.db")
 
 
-def write_file(path, frames):
+def write_file(path, frames, sums=None):
     with h5py.File(path, "w") as file:
         file.create_dataset(DATASET, data=frames, chunks=(1, *frames.shape[1:]))
+        if sums is not None:
+            file.create_dataset(SUM_DATASET, data=sums, chunks=(1,), maxshape=(None,))
     return path
 
 
-def documents(paths, n_frames=len(FRAMES), waveform=False):
+def documents(paths, n_frames=len(FRAMES), waveform=False, sums=False):
     """An energy scan as classic ophyd emits it, one datum per event."""
     run = compose_run()
     yield "start", run.start_doc
@@ -72,6 +76,13 @@ def documents(paths, n_frames=len(FRAMES), waveform=False):
     }
     if waveform:
         keys["wave"] = {"source": "sim", "dtype": "array", "shape": [20]}
+    if sums:
+        keys["image_sum"] = {
+            "source": "sim",
+            "dtype": "number",
+            "shape": [],
+            "external": "FILESTORE:",
+        }
     stream = run.compose_descriptor(name="primary", data_keys=keys)
     yield "descriptor", stream.descriptor_doc
     per_file = n_frames // len(paths)
@@ -84,15 +95,31 @@ def documents(paths, n_frames=len(FRAMES), waveform=False):
                 resource_kwargs={"frame_per_point": 1},
             )
             yield "resource", resource.resource_doc
+            if sums:
+                sum_resource = run.compose_resource(
+                    spec="AD_HDF5",
+                    root="/",
+                    resource_path=str(paths[i // per_file]),
+                    resource_kwargs={"frame_per_point": 1, "dataset": SUM_DATASET},
+                )
+                yield "resource", sum_resource.resource_doc
         datum = resource.compose_datum(datum_kwargs={"point_number": i % per_file})
         yield "datum", datum
         data = {"energy": np.float64(280 + i), "image": datum["datum_id"]}
+        filled = {"image": False}
+        if sums:
+            sum_datum = sum_resource.compose_datum(
+                datum_kwargs={"point_number": i % per_file}
+            )
+            yield "datum", sum_datum
+            data["image_sum"] = sum_datum["datum_id"]
+            filled["image_sum"] = False
         if waveform:
             data["wave"] = np.full(20, i)
         yield "event", stream.compose_event(
             data=data,
             timestamps=dict.fromkeys(data, time.time()),
-            filled={"image": False},
+            filled=filled,
         )
     yield "stop", run.compose_stop()
 
@@ -129,6 +156,25 @@ def test_one_file_per_frame(tmp_path, client, queue, callback):
         callback(*doc)
     drain(Uploader(queue, client))
     assert_complete(client, docs[0][1]["uid"])
+
+
+@pytest.mark.parametrize("files", [1, 5], ids=["one file", "file per frame"])
+def test_per_frame_values_beside_the_image(tmp_path, client, queue, callback, files):
+    """Like a detector's sum, saved in the same file as the image."""
+    paths = [
+        write_file(tmp_path / f"{i}.h5", frames, sums)
+        for i, (frames, sums) in enumerate(
+            zip(np.split(FRAMES, files), np.split(SUMS, files))
+        )
+    ]
+    docs = list(documents(paths, sums=True))
+    for doc in docs:
+        callback(*doc)
+    drain(Uploader(queue, client))
+    uid = docs[0][1]["uid"]
+    assert queue.processed(uid) == []
+    assert_complete(client, uid)
+    np.testing.assert_array_equal(client[uid]["primary"]["image_sum"].read(), SUMS)
 
 
 def swmr_writer(path, go, written):

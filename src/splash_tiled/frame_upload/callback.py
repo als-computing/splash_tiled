@@ -4,6 +4,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from splash_tiled.frame_upload import telemetry
 from splash_tiled.frame_upload.queue import DocumentQueue
 
 logger = logging.getLogger(__name__)
@@ -40,13 +41,20 @@ class QueueCallback:
                 logger.warning(
                     "Ignored %r document: the start of its run was missed", name
                 )
+                telemetry.documents_ignored.add(
+                    1, {"bluesky.document.name": name, "reason": "start_missed"}
+                )
                 return
             if name == "stop":
                 self._check_complete(run, doc)
             self._queue.put(run, name, doc)
             self._remember(run, name, doc.get("uid", ""))
+            telemetry.documents_received.add(1, {"bluesky.document.name": name})
         except Exception:
             logger.exception("Could not queue %r document for Tiled", name)
+            telemetry.documents_ignored.add(
+                1, {"bluesky.document.name": name, "reason": "error"}
+            )
 
     def _remember(self, run: str, name: str, uid: str) -> None:
         if name == "start":
@@ -77,3 +85,4 @@ class QueueCallback:
                 received,
                 expected,
             )
+            telemetry.events_missing.add(expected - received)

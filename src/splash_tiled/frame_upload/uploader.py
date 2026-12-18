@@ -4,13 +4,16 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 from pathlib import Path
 
 import httpx2
 import typer
+from opentelemetry.trace import Status, StatusCode
 from tiled.client import from_uri
 from tiled.client.container import Container
 
+from splash_tiled.frame_upload import telemetry
 from splash_tiled.frame_upload.auth import ClientCredentialsAuth, TokenError
 from splash_tiled.frame_upload.callback import QueueCallback
 from splash_tiled.frame_upload.listener import listen
@@ -60,17 +63,30 @@ class Uploader:
         item = self._queue.next_pending()
         if item is None:
             return False
-        try:
-            self._session(item).process(item.name, item.doc)
-        except Exception as error:
-            # The session may be half-updated. Drop it, so that the next attempt
-            # rebuilds it from the queue exactly as after a restart.
-            self._sessions.pop(item.run, None)
-            if is_temporary(error):
-                raise
-            logger.exception("Run %s set aside", item.run)
-            self._queue.mark_failed(item.run, repr(error))
-            return True
+        attributes = {"bluesky.run.uid": item.run, "bluesky.document.name": item.name}
+        with telemetry.tracer.start_as_current_span(
+            f"process {item.name}", attributes=attributes
+        ) as span:
+            try:
+                self._session(item).process(item.name, item.doc)
+            except Exception as error:
+                # The session may be half-updated. Drop it, so that the next
+                # attempt rebuilds it from the queue exactly as after a restart.
+                self._sessions.pop(item.run, None)
+                if is_temporary(error):
+                    self._count(item, "retry")
+                    raise  # The span records it.
+                span.record_exception(error)
+                span.set_status(Status(StatusCode.ERROR, repr(error)))
+                logger.exception("Run %s set aside", item.run)
+                self._queue.mark_failed(item.run, repr(error))
+                self._count(item, "failed")
+                return True
+        self._count(item, "ok")
+        if item.queued_at is not None:
+            telemetry.queue_time.record(
+                time.time() - item.queued_at, {"bluesky.document.name": item.name}
+            )
         self._queue.mark_done(item)
         if item.name == "stop":
             del self._sessions[item.run]
@@ -83,10 +99,21 @@ class Uploader:
             session = RunSession(
                 self._client, self._frame_timeout, self._access_tags_field
             )
-            for earlier in self._queue.processed(item.run):
-                session.process(earlier.name, earlier.doc, replaying=True)
+            earlier = self._queue.processed(item.run)
+            if earlier:
+                with telemetry.tracer.start_as_current_span(
+                    "resume run", attributes={"documents.replayed": len(earlier)}
+                ):
+                    for done in earlier:
+                        session.process(done.name, done.doc, replaying=True)
             self._sessions[item.run] = session
         return session
+
+    @staticmethod
+    def _count(item: QueuedDocument, outcome: str) -> None:
+        telemetry.documents_processed.add(
+            1, {"bluesky.document.name": item.name, "outcome": outcome}
+        )
 
     def run(self, stop: threading.Event) -> None:
         """Process documents as they arrive, until ``stop`` is set."""
@@ -207,13 +234,21 @@ def run(
 
     To log in, set TILED_API_KEY, or set TILED_OIDC_CLIENT_SECRET and the --oidc
     options to use a service account of the identity provider.
+
+    To send traces and metrics with OpenTelemetry, set OTEL_EXPORTER_OTLP_ENDPOINT
+    (OTLP over HTTP, such as http://collector:4318).
     """
     logging.basicConfig(level=logging.INFO)
     logging.getLogger("httpx2").setLevel(logging.WARNING)
     auth = service_account_auth(oidc_token_url, oidc_client_id, oidc_scope)
     lock = lock_queue(queue)
     stop = threading.Event()
+    stop_telemetry = None
     try:
+        stop_telemetry = telemetry.configure()
+        if stop_telemetry:
+            # Its own connection: the gauges are read on the exporter's thread.
+            telemetry.observe_queue(DocumentQueue(queue))
         client = from_uri(tiled_uri, auth=auth)
         for key in filter(None, tiled_path.split("/")):
             client = client[key]
@@ -228,6 +263,8 @@ def run(
     except KeyboardInterrupt:
         logger.info("Stopped. Remaining documents stay in the queue.")
     finally:
+        if stop_telemetry:
+            stop_telemetry()
         lock.close()
 
 
