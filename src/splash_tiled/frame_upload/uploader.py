@@ -1,14 +1,9 @@
-"""The uploader process: move queued documents and their frames to Tiled.
+"""The uploader process: move queued documents and their frames to Tiled."""
 
-The public API is async, so other sources of work can share the event loop. The
-Tiled client, Bluesky's writer, h5py and sqlite3 only have blocking APIs, so
-those calls run in worker threads, one at a time to keep documents in order.
-"""
-
-import asyncio
 import logging
 import os
 import sqlite3
+import threading
 from pathlib import Path
 
 import httpx2
@@ -20,7 +15,7 @@ from splash_tiled.frame_upload.auth import ClientCredentialsAuth, TokenError
 from splash_tiled.frame_upload.callback import QueueCallback
 from splash_tiled.frame_upload.listener import listen
 from splash_tiled.frame_upload.queue import DocumentQueue, QueuedDocument
-from splash_tiled.frame_upload.writer import RunSession
+from splash_tiled.frame_upload.writer import DEFAULT_ACCESS_TAGS_FIELD, RunSession
 
 logger = logging.getLogger(__name__)
 app = typer.Typer(
@@ -48,27 +43,25 @@ class Uploader:
         queue: DocumentQueue,
         client: Container,
         frame_timeout: float = 60.0,
-        access_tags: list[str] | None = None,
+        access_tags_field: str = DEFAULT_ACCESS_TAGS_FIELD,
     ) -> None:
         self._queue = queue
         self._client = client
         self._frame_timeout = frame_timeout
-        self._access_tags = access_tags
+        self._access_tags_field = access_tags_field
         self._sessions: dict[str, RunSession] = {}
 
-    async def step(self) -> bool:
+    def step(self) -> bool:
         """Process one document. Return False if there was nothing to do.
 
         A temporary error is raised, and the document stays in the queue. Any
         other error sets the run aside so that later runs are not held up.
-
-        Do not call this again until the previous call has finished.
         """
-        item = await asyncio.to_thread(self._queue.next_pending)
+        item = self._queue.next_pending()
         if item is None:
             return False
         try:
-            await asyncio.to_thread(self._process, item)
+            self._session(item).process(item.name, item.doc)
         except Exception as error:
             # The session may be half-updated. Drop it, so that the next attempt
             # rebuilds it from the queue exactly as after a restart.
@@ -76,38 +69,38 @@ class Uploader:
             if is_temporary(error):
                 raise
             logger.exception("Run %s set aside", item.run)
-            await asyncio.to_thread(self._queue.mark_failed, item.run, repr(error))
+            self._queue.mark_failed(item.run, repr(error))
             return True
-        await asyncio.to_thread(self._queue.mark_done, item)
+        self._queue.mark_done(item)
         if item.name == "stop":
             del self._sessions[item.run]
             logger.info("Run %s complete", item.run)
         return True
 
-    def _process(self, item: QueuedDocument) -> None:
-        self._session(item).process(item.name, item.doc)
-
     def _session(self, item: QueuedDocument) -> RunSession:
         session = self._sessions.get(item.run)
         if session is None:
-            session = RunSession(self._client, self._frame_timeout, self._access_tags)
+            session = RunSession(
+                self._client, self._frame_timeout, self._access_tags_field
+            )
             for earlier in self._queue.processed(item.run):
                 session.process(earlier.name, earlier.doc, replaying=True)
             self._sessions[item.run] = session
         return session
 
-    async def run_forever(self) -> None:
+    def run(self, stop: threading.Event) -> None:
+        """Process documents as they arrive, until ``stop`` is set."""
         backoff = 1.0
-        while True:
+        while not stop.is_set():
             try:
-                if not await self.step():
-                    await asyncio.sleep(POLL_SECONDS)
+                if not self.step():
+                    stop.wait(POLL_SECONDS)
                 backoff = 1.0
             except Exception as error:
                 if not is_temporary(error):
                     raise
                 logger.warning("Tiled unavailable, retry in %g s: %r", backoff, error)
-                await asyncio.sleep(backoff)
+                stop.wait(backoff)
                 backoff = min(backoff * 2, MAX_BACKOFF_SECONDS)
 
 
@@ -122,13 +115,28 @@ def lock_queue(path: Path) -> sqlite3.Connection:
     return lock
 
 
-async def listen_and_upload(
-    uploader: Uploader, queue: Path, address: str, prefix: str
+def listen_and_upload(
+    uploader: Uploader, queue: Path, address: str, prefix: str, stop: threading.Event
 ) -> None:
-    """Receive and upload at the same time. Stops if either one fails."""
-    async with asyncio.TaskGroup() as tasks:
-        tasks.create_task(listen(address, QueueCallback(queue), prefix.encode()))
-        tasks.create_task(uploader.run_forever())
+    """Receive and upload at the same time. Stops if either one fails.
+
+    Receiving has its own thread, so that documents reach the disk right away
+    even while a frame is being sent or Tiled is down.
+    """
+
+    def receive() -> None:
+        try:
+            listen(address, QueueCallback(queue), stop, prefix.encode())
+        finally:
+            stop.set()
+
+    listener = threading.Thread(target=receive, name="listener")
+    listener.start()
+    try:
+        uploader.run(stop)
+    finally:
+        stop.set()
+        listener.join()
 
 
 def service_account_auth(
@@ -177,8 +185,10 @@ def run(
     tiled_path: str = typer.Option(
         "", envvar="TILED_PATH", help="Existing container to write runs into."
     ),
-    access_tag: list[str] = typer.Option(
-        [], help="Tag for runs without `tiled_access_tags` in their start document."
+    access_tags_field: str = typer.Option(
+        DEFAULT_ACCESS_TAGS_FIELD,
+        envvar="FRAME_UPLOADER_ACCESS_TAGS_FIELD",
+        help="Field of the start document with the run's access tag or tags.",
     ),
     frame_timeout: float = typer.Option(
         60.0, help="Seconds to wait for a frame to be readable in its file."
@@ -201,19 +211,20 @@ def run(
     logging.basicConfig(level=logging.INFO)
     logging.getLogger("httpx2").setLevel(logging.WARNING)
     auth = service_account_auth(oidc_token_url, oidc_client_id, oidc_scope)
-    # Held until asyncio.run returns, which is after its worker threads finish.
     lock = lock_queue(queue)
+    stop = threading.Event()
     try:
         client = from_uri(tiled_uri, auth=auth)
         for key in filter(None, tiled_path.split("/")):
             client = client[key]
         uploader = Uploader(
-            DocumentQueue(queue), client, frame_timeout, access_tag or None
+            DocumentQueue(queue), client, frame_timeout, access_tags_field
         )
         if zmq_address:
-            asyncio.run(listen_and_upload(uploader, queue, zmq_address, zmq_prefix))
-        else:
-            asyncio.run(uploader.run_forever())
+            listen_and_upload(uploader, queue, zmq_address, zmq_prefix, stop)
+            # Only reached if the listener failed. Its error is already printed.
+            raise typer.Exit(1)
+        uploader.run(stop)
     except KeyboardInterrupt:
         logger.info("Stopped. Remaining documents stay in the queue.")
     finally:

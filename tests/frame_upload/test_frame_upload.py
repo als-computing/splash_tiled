@@ -1,6 +1,5 @@
 """End-to-end tests: simulated areaDetector file -> queue -> uploader -> Tiled."""
 
-import asyncio
 import multiprocessing
 import time
 
@@ -12,12 +11,15 @@ from event_model import compose_run
 from tiled.catalog import from_uri as catalog_from_uri
 from tiled.client import Context, from_context
 from tiled.client.array import ArrayClient
+from tiled.client.container import Container
 from tiled.client.dataframe import DataFrameClient
+from tiled.client.utils import ClientError
 from tiled.server.app import build_app
 
 from splash_tiled.frame_upload import QueueCallback
 from splash_tiled.frame_upload.queue import DocumentQueue
 from splash_tiled.frame_upload.uploader import Uploader, lock_queue
+from splash_tiled.frame_upload.writer import RunSession
 
 DATASET = "/entry/data/data"
 FRAMES = np.random.default_rng(0).integers(1, 60000, (5, 32, 48), dtype="uint16")
@@ -95,8 +97,8 @@ def documents(paths, n_frames=len(FRAMES), waveform=False):
     yield "stop", run.compose_stop()
 
 
-async def drain(uploader):
-    while await uploader.step():
+def drain(uploader):
+    while uploader.step():
         pass
 
 
@@ -109,25 +111,23 @@ def assert_complete(client, uid):
     assert list(table["energy"]) == [280, 281, 282, 283, 284]
 
 
-@pytest.mark.asyncio
-async def test_one_file_per_scan(tmp_path, client, queue, callback):
+def test_one_file_per_scan(tmp_path, client, queue, callback):
     path = write_file(tmp_path / "scan.h5", FRAMES)
     docs = list(documents([path]))
     for doc in docs:
         callback(*doc)
-    await drain(Uploader(queue, client))
+    drain(Uploader(queue, client))
     path.unlink()  # The data in Tiled must not depend on the local file.
     assert_complete(client, docs[0][1]["uid"])
     assert queue.processed(docs[0][1]["uid"]) == []
 
 
-@pytest.mark.asyncio
-async def test_one_file_per_frame(tmp_path, client, queue, callback):
+def test_one_file_per_frame(tmp_path, client, queue, callback):
     paths = [write_file(tmp_path / f"{i}.h5", FRAMES[[i]]) for i in range(5)]
     docs = list(documents(paths))
     for doc in docs:
         callback(*doc)
-    await drain(Uploader(queue, client))
+    drain(Uploader(queue, client))
     assert_complete(client, docs[0][1]["uid"])
 
 
@@ -150,8 +150,7 @@ def swmr_writer(path, go, written):
         go.acquire()  # Keep the file open until the test is finished.
 
 
-@pytest.mark.asyncio
-async def test_frames_arrive_while_file_is_open(tmp_path, client, queue, callback):
+def test_frames_arrive_while_file_is_open(tmp_path, client, queue, callback):
     path = tmp_path / "live.h5"
     spawn = multiprocessing.get_context("spawn")
     go, written = spawn.Semaphore(0), spawn.Semaphore(0)
@@ -167,7 +166,7 @@ async def test_frames_arrive_while_file_is_open(tmp_path, client, queue, callbac
             callback(name, doc)
             if name == "event":
                 go.release()  # The event is queued before the frame is on disk.
-            await drain(uploader)
+            drain(uploader)
             if name == "event":
                 seen += 1
                 image = client[uid]["primary"]["image"].read()
@@ -185,8 +184,7 @@ async def test_frames_arrive_while_file_is_open(tmp_path, client, queue, callbac
     "owner, method",
     [(ArrayClient, "patch"), (DataFrameClient, "append_partition")],
 )
-@pytest.mark.asyncio
-async def test_resume_after_lost_request(
+def test_resume_after_lost_request(
     tmp_path, client, queue, callback, monkeypatch, owner, method, applied
 ):
     """Each request fails once, before or after the server has acted on it."""
@@ -210,7 +208,7 @@ async def test_resume_after_lost_request(
     failures = 0
     while True:
         try:
-            if not await uploader.step():
+            if not uploader.step():
                 break
         except httpx2.ReadTimeout:
             failures += 1
@@ -222,10 +220,7 @@ async def test_resume_after_lost_request(
     np.testing.assert_array_equal(wave[:, 0], range(5))
 
 
-@pytest.mark.asyncio
-async def test_restart_at_every_document(
-    tmp_path, client, queue, callback, monkeypatch
-):
+def test_restart_at_every_document(tmp_path, client, queue, callback, monkeypatch):
     path = write_file(tmp_path / "scan.h5", FRAMES)
     docs = list(documents([path]))
     for doc in docs:
@@ -237,16 +232,13 @@ async def test_restart_at_every_document(
         "patch",
         lambda self, *a, **k: uploads.append(1) or original(self, *a, **k),
     )
-    while await Uploader(queue, client).step():
+    while Uploader(queue, client).step():
         pass
     assert_complete(client, docs[0][1]["uid"])
     assert len(uploads) == 5  # Frames already in Tiled are not sent again.
 
 
-@pytest.mark.asyncio
-async def test_unreadable_frame_does_not_block_next_run(
-    tmp_path, client, queue, callback
-):
+def test_unreadable_frame_does_not_block_next_run(tmp_path, client, queue, callback):
     missing = tmp_path / "missing.h5"
     bad, good = list(documents([missing])), list(
         documents([write_file(tmp_path / "good.h5", FRAMES)])
@@ -254,54 +246,134 @@ async def test_unreadable_frame_does_not_block_next_run(
     for doc in bad + good:
         callback(*doc)
     uploader = Uploader(queue, client, frame_timeout=0)
-    await drain(uploader)
+    drain(uploader)
     assert_complete(client, good[0][1]["uid"])
     ((run, error),) = queue.failed()
     assert run == bad[0][1]["uid"] and "FrameNotReady" in error
 
     write_file(missing, FRAMES)
     assert queue.retry_failed() == 1
-    await drain(uploader)
+    drain(uploader)
     assert_complete(client, run)
 
 
-@pytest.mark.asyncio
-async def test_interleaved_runs_are_kept_apart(tmp_path, client, queue, callback):
+@pytest.mark.parametrize(
+    "dtype, values",
+    [
+        ("number", [280, 280.5]),
+        ("number", [None, 1.5]),
+        ("number", [1.5, None]),
+        ("string", [None, "open"]),
+        ("array", [[[1, 2]] * 10, [[3, 4]] * 10]),
+    ],
+)
+def test_event_values(client, dtype, values):
+    shape = [10, 2] if dtype == "array" else []
+    run = compose_run()
+    key = {"source": "sim", "dtype": dtype, "shape": shape}
+    stream = run.compose_descriptor(name="primary", data_keys={"x": key})
+    session = RunSession(client, frame_timeout=0)
+    session.process("start", run.start_doc)
+    session.process("descriptor", stream.descriptor_doc)
+    for value in values:
+        event = stream.compose_event(data={"x": value}, timestamps={"x": 0})
+        session.process("event", event)
+    session.process("stop", run.compose_stop())
+
+    primary = client[run.start_doc["uid"]]["primary"]
+    if dtype == "array":
+        np.testing.assert_array_equal(primary["x"].read(), values)
+        assert primary["x"].dims == ("time", "dim_10", "dim_2")
+    else:
+        column = primary.base["internal"].read()["x"]
+        missing = [value is None for value in values]
+        assert list(column.isna()) == missing
+        assert list(column.dropna()) == [v for v in values if v is not None]
+
+
+def test_value_that_does_not_fit_its_column_is_refused(client):
+    """Better to set the run aside than to store 280 for 280.5."""
+    run = compose_run()
+    key = {"source": "sim", "dtype": "integer", "shape": []}
+    stream = run.compose_descriptor(name="primary", data_keys={"x": key})
+    session = RunSession(client, frame_timeout=0)
+    session.process("start", run.start_doc)
+    session.process("descriptor", stream.descriptor_doc)
+    session.process("event", stream.compose_event(data={"x": 1}, timestamps={"x": 0}))
+    with pytest.raises(ClientError, match="truncated"):
+        session.process(
+            "event", stream.compose_event(data={"x": 1.5}, timestamps={"x": 0})
+        )
+
+
+@pytest.mark.parametrize(
+    "field, metadata, expected",
+    [
+        ("tiled_access_tags", {"tiled_access_tags": ["a", "b"]}, ["a", "b"]),
+        ("esaf", {"esaf": "a", "tiled_access_tags": ["b"]}, ["a"]),
+        ("esaf", {"esaf": ["a"]}, ["a"]),
+        ("esaf", {"tiled_access_tags": ["b"]}, None),
+    ],
+)
+def test_access_tags_come_from_the_start_document(
+    tmp_path, client, queue, callback, monkeypatch, caplog, field, metadata, expected
+):
+    used = []
+    original = type(client).new
+
+    def new(self, *args, access_tags=None, **kwargs):
+        # This server has no access policy, so it would refuse the tags.
+        used.append(access_tags)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Container, "new", new)
+    docs = list(documents([write_file(tmp_path / "scan.h5", FRAMES)]))
+    docs[0][1].update(metadata)
+    for doc in docs:
+        callback(*doc)
+    drain(Uploader(queue, client, access_tags_field=field))
+    uid = docs[0][1]["uid"]
+    assert_complete(client, uid)
+    assert used == [expected] * 4  # The run, stream, table and frames.
+    start = client[uid].metadata["start"]
+    assert "tiled_access_tags" not in start
+    assert start.get("esaf") == metadata.get("esaf")
+    assert ("has no access tags" in caplog.text) == (expected is None)
+
+
+def test_invalid_access_tags_set_the_run_aside(tmp_path, client, queue, callback):
+    docs = list(documents([tmp_path / "scan.h5"]))
+    docs[0][1]["esaf"] = {"id": 5}
+    for doc in docs:
+        callback(*doc)
+    drain(Uploader(queue, client, access_tags_field="esaf"))
+    assert "not a tag or a list of tags" in queue.failed()[0][1]
+    assert list(client) == []
+
+
+def test_configuration_update_is_recorded_once(client):
+    run = compose_run()
+    key = {"source": "sim", "dtype": "number", "shape": []}
+    first = run.compose_descriptor(name="primary", data_keys={"x": key})
+    update = {**first.descriptor_doc, "uid": "second"}
+    for _ in range(2):  # The second time is a restart.
+        session = RunSession(client, frame_timeout=0)
+        session.process("start", run.start_doc)
+        session.process("descriptor", first.descriptor_doc)
+        session.process("descriptor", update)
+    metadata = client[run.start_doc["uid"]]["primary"].metadata
+    assert [u["uid"] for u in metadata["_config_updates"]] == ["second"]
+
+
+def test_interleaved_runs_are_kept_apart(tmp_path, client, queue, callback):
     path = write_file(tmp_path / "scan.h5", FRAMES)
     first, second = list(documents([path])), list(documents([path]))
     for pair in zip(first, second):
         for doc in pair:
             callback(*doc)
-    await drain(Uploader(queue, client))
+    drain(Uploader(queue, client))
     assert_complete(client, first[0][1]["uid"])
     assert_complete(client, second[0][1]["uid"])
-
-
-@pytest.mark.asyncio
-async def test_event_loop_stays_free_while_waiting_for_a_frame(
-    tmp_path, client, queue, callback
-):
-    path = tmp_path / "late.h5"
-    docs = list(documents([path]))
-    for doc in docs:
-        callback(*doc)
-    task = asyncio.create_task(Uploader(queue, client).run_forever())
-    slowest = 0.0
-    for _ in range(100):
-        before = time.monotonic()
-        await asyncio.sleep(0.01)
-        slowest = max(slowest, time.monotonic() - before)
-    assert slowest < 0.5
-    assert queue.next_pending().name == "event"  # Still waiting for the file.
-
-    write_file(path, FRAMES)
-    while await asyncio.to_thread(queue.next_pending):
-        assert not task.done()
-        await asyncio.sleep(0.05)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert_complete(client, docs[0][1]["uid"])
 
 
 def test_callback_never_raises(callback):

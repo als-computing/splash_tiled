@@ -276,7 +276,7 @@ needs:
   `create:node`. Set `TILED_OIDC_SCOPE` if those are optional scopes of the client.
 - **Access tags**: Tiled knows the account by the token's `sub` (a UUID), so tag
   definitions must use that. It needs write access to the container that runs go
-  into, as well as to the tags on the runs.
+  into. For every tag it puts on runs, it must be an owner and have write access.
 
 Requirements:
 
@@ -301,8 +301,12 @@ such as a frame that never becomes readable, is set aside so that later runs
 continue. `frame-uploader failed` lists those runs and `frame-uploader retry`
 retries them. The HDF5 files must still be there when their frames are sent.
 
-Access tags come from `tiled_access_tags` in the start document, or from
-`--access-tag` if it is absent.
+Access tags are read from each run's start document, as one tag or a list of
+tags. The field is `tiled_access_tags` unless set with `--access-tags-field` or
+`FRAME_UPLOADER_ACCESS_TAGS_FIELD`. It must hold complete tag names, such as
+`SB-01482-001-raw`. A run without the field is uploaded without tags, and a
+warning is logged. With Tiled's tag policy, only the uploader's own account can
+then see it.
 
 ## Contributing
 

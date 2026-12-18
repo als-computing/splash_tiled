@@ -37,8 +37,7 @@ bl733 = [
   "fabio",
 ]
 frame-upload = [
-  # Pinned: splash_tiled.frame_upload.writer subclasses a private class.
-  "bluesky-tiled-plugins==2.0.16",
+  "bluesky-tiled-plugins>=2.0.16,<3",
   "h5py",
   "hdf5plugin",
   "pyzmq",

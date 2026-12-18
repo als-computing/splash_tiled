@@ -30,8 +30,14 @@ from splash_tiled.frame_upload.frames import wait_for_frame
 logger = logging.getLogger(__name__)
 
 TABLE = "internal"
+DEFAULT_ACCESS_TAGS_FIELD = "tiled_access_tags"
 # Arrays in events up to this size are table cells. Larger ones get a node.
 MAX_ARRAY_SIZE_IN_TABLE = 16
+COLUMN_TYPES = {
+    "number": pyarrow.float64(),
+    "integer": pyarrow.int64(),
+    "boolean": pyarrow.bool_(),
+}
 
 
 def _create_or_get(
@@ -44,6 +50,22 @@ def _create_or_get(
         if error.response.status_code != 409:
             raise
         return parent[key], False
+
+
+def _read_access_tags(start: dict[str, Any], field: str) -> list[str] | None:
+    """The run's access tags: one string, or a list of them."""
+    value = start.get(field)
+    if not value:
+        logger.warning(
+            "Run %s has no access tags: %r is not in its start document",
+            start["uid"],
+            field,
+        )
+        return None
+    tags = [value] if isinstance(value, str) else value
+    if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+        raise ValueError(f"{field!r} is not a tag or a list of tags: {value!r}")
+    return tags
 
 
 def _needs_own_array(data_key: dict[str, Any]) -> bool:
@@ -74,36 +96,38 @@ class _Stream:
             self._table = node[TABLE]
             self._rows_in_tiled = set(self._table.read(["seq_num"])["seq_num"])
 
-    def write_row(self, row: dict[str, Any]) -> None:
-        """Add an event to the table, unless an earlier attempt already did."""
-        if row["seq_num"] in self._rows_in_tiled:
-            return
-        if self._table is None:
-            self._table = self._create_table(row)
-        schema = self._table.structure().arrow_schema_decoded
-        if unknown := row.keys() - set(schema.names):
-            raise ValueError(f"Not in the first event of the stream: {unknown}")
-        self._table.append_partition(
-            0, pyarrow.Table.from_pylist([row], schema=schema.remove_metadata())
-        )
+    def has_row(self, seq_num: int) -> bool:
+        """Whether an earlier attempt already wrote this event."""
+        return seq_num in self._rows_in_tiled
 
-    def _create_table(self, row: dict[str, Any]) -> DataFrameClient:
-        schema = pyarrow.Table.from_pylist([row]).schema
+    def write_row(self, row: dict[str, Any]) -> None:
+        table = pyarrow.Table.from_pylist([row])
+        if self._table is None:
+            self._table = self._create_table(table.schema)
+        # The server converts to the column types, and refuses if that loses data.
+        self._table.append_partition(0, table)
+
+    def _create_table(self, schema: pyarrow.Schema) -> DataFrameClient:
         for i, field in enumerate(schema):
-            # The first event does not tell the type of a missing value.
+            declared = self.data_keys.get(field.name, {}).get("dtype")
+            # The first event alone can mislead: its value may be missing, or be
+            # a whole number where later ones are not.
             if pyarrow.types.is_null(field.type):
-                schema = schema.set(i, field.with_type(pyarrow.string()))
-            elif pyarrow.types.is_list(field.type) and pyarrow.types.is_null(
-                field.type.value_type
-            ):
-                schema = schema.set(
-                    i, field.with_type(pyarrow.list_(pyarrow.string()))
-                )
+                column_type = COLUMN_TYPES.get(declared, pyarrow.string())
+            elif declared == "number" and pyarrow.types.is_integer(field.type):
+                column_type = pyarrow.float64()
+            else:
+                continue
+            schema = schema.set(i, field.with_type(column_type))
         return self.node.create_appendable_table(
             schema=schema,
             key=TABLE,
             metadata=truncate_json_overflow(
-                {key: spec for key, spec in self.data_keys.items() if key in row}
+                {
+                    key: spec
+                    for key, spec in self.data_keys.items()
+                    if key in schema.names
+                }
             ),
             access_tags=self._access_tags,
         )
@@ -113,32 +137,45 @@ class _Stream:
         metadata = truncate_json_overflow(self.data_keys[key])
         array = self._arrays.get(key)
         try:
-            block = np.asarray([value], array.dtype if array else metadata["dtype_numpy"])
+            block = np.asarray(
+                [value], array.dtype if array else metadata["dtype_numpy"]
+            )
         except (KeyError, TypeError, ValueError):
             block = np.asarray([value])  # The declared type can be missing or wrong.
         if block.dtype.kind == "O":
             block = np.asarray([value])
-        self.write_block(
-            key, position, block, {**metadata, "dtype_numpy": block.dtype.str}
-        )
+        # Named by size, so that xarray aligns arrays of equal length.
+        dims = ("time", *(f"dim_{size}" for size in block.shape[1:]))
+        metadata["dtype_numpy"] = block.dtype.str
+        self.write_block(key, position, block, metadata, dims)
 
     def write_block(
-        self, key: str, position: int, block: np.ndarray, metadata: dict[str, Any]
+        self,
+        key: str,
+        position: int,
+        block: np.ndarray,
+        metadata: dict[str, Any],
+        dims: tuple[str, ...] | None = None,
     ) -> None:
         """Write to an array along its first axis, creating it if necessary."""
         if key not in self._arrays:
-            self._arrays[key] = self._open_array(key, block, metadata)
+            self._arrays[key] = self._open_array(key, block, metadata, dims)
         # Writing at an explicit position makes it safe to send a block twice.
         self._arrays[key].patch(block, offset=(position,), extend=True)
 
     def _open_array(
-        self, key: str, block: np.ndarray, metadata: dict[str, Any]
+        self,
+        key: str,
+        block: np.ndarray,
+        metadata: dict[str, Any],
+        dims: tuple[str, ...] | None,
     ) -> ArrayClient:
         structure = ArrayStructure(
             shape=block.shape,
             # One chunk per event. The first chunk fixes the size of all others.
             chunks=tuple((size,) for size in block.shape),
             data_type=BuiltinDtype.from_numpy_dtype(block.dtype),
+            dims=dims,
         )
         source = DataSource(structure=structure, structure_family=StructureFamily.array)
         array, _ = _create_or_get(
@@ -182,11 +219,14 @@ class FrameRunWriter(DocumentRouter):
     processed with ``replaying`` set, then continue as normal.
     """
 
-    def __init__(self, client: Container, frame_timeout: float) -> None:
+    def __init__(
+        self, client: Container, frame_timeout: float, access_tags_field: str
+    ) -> None:
         super().__init__()
         self.replaying = False
         self._client = client
         self._frame_timeout = frame_timeout
+        self._access_tags_field = access_tags_field
         self._run: Any = None
         self._access_tags: list[str] | None = None
         self._streams: dict[str, _Stream] = {}  # By name.
@@ -196,7 +236,9 @@ class FrameRunWriter(DocumentRouter):
         self._first_index: dict[str, int] = {}
 
     def start(self, doc: dict[str, Any]) -> None:
-        self._access_tags = doc.pop("tiled_access_tags", None)
+        self._access_tags = _read_access_tags(doc, self._access_tags_field)
+        # An instruction to the writer, not metadata. Other fields are kept.
+        doc.pop(DEFAULT_ACCESS_TAGS_FIELD, None)
         specs = [
             Spec(spec) if isinstance(spec, str) else Spec(**spec)
             for spec in doc.pop("tiled_specs", None) or []
@@ -244,7 +286,8 @@ class FrameRunWriter(DocumentRouter):
         stream = self._streams[self._stream_names[doc["descriptor"]]]
         position = stream.n_events
         stream.n_events += 1
-        if self.replaying:
+        # The row is written last, so if it is there then so are the arrays.
+        if self.replaying or stream.has_row(doc["seq_num"]):
             return
         row = {"seq_num": doc["seq_num"], "time": doc["time"]}
         for key, value in doc["data"].items():
@@ -307,15 +350,12 @@ class RunSession:
         self,
         client: Container,
         frame_timeout: float,
-        access_tags: list[str] | None = None,
+        access_tags_field: str = DEFAULT_ACCESS_TAGS_FIELD,
     ) -> None:
-        self._writer = FrameRunWriter(client, frame_timeout)
+        self._writer = FrameRunWriter(client, frame_timeout, access_tags_field)
         self._normalizer = RunNormalizer()
         self._normalizer.subscribe(self._writer)
-        self._access_tags = access_tags
 
     def process(self, name: str, doc: dict[str, Any], replaying: bool = False) -> None:
-        if name == "start" and self._access_tags:
-            doc = {"tiled_access_tags": self._access_tags, **doc}
         self._writer.replaying = replaying
         self._normalizer(name, doc)

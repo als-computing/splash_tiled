@@ -17,8 +17,7 @@ class QueueCallback:
 
         RE.subscribe(QueueCallback("/var/lib/frame-uploader/queue.db"))
 
-    This must stay synchronous. The RunEngine does not await callbacks, so an
-    async one would silently receive nothing. Each call is one small local write.
+    Each call is one small local write, so it does not slow the scan down.
 
     Errors are logged, not raised: a problem with the Tiled copy must not stop
     data collection.

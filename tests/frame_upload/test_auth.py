@@ -1,5 +1,6 @@
 """Client credentials login, against a stand-in for Keycloak."""
 
+import asyncio
 import json
 import threading
 import time
@@ -14,6 +15,8 @@ import pytest
 import typer
 import uvicorn
 from cryptography.hazmat.primitives.asymmetric import rsa
+from sqlalchemy.ext.asyncio import create_async_engine
+from tiled.access_control.access_tags import update_access_tags_tables
 from tiled.client import from_uri
 from tiled.server.app import build_app_from_config
 
@@ -25,6 +28,7 @@ from splash_tiled.frame_upload.uploader import (
     service_account_auth,
 )
 
+ESAF_TAG = "SB-00001-001-raw"
 TOKEN_URL = "https://idp.test/token"
 SCOPES = ["read:metadata", "read:data", "write:metadata", "write:data", "create:node"]
 
@@ -177,6 +181,15 @@ def keycloak():
     server.server_close()
 
 
+async def define_tag(catalog, account):
+    """Let ``account`` apply ESAF_TAG and write to what is tagged with it."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{catalog}")
+    await update_access_tags_tables(
+        engine, {ESAF_TAG: {account: SCOPES}}, {ESAF_TAG: [account]}, set()
+    )
+    await engine.dispose()
+
+
 @pytest.fixture
 def tiled_uri(tmp_path, keycloak):
     """A Tiled server that trusts ``keycloak`` and enforces access tags."""
@@ -226,14 +239,14 @@ def tiled_uri(tmp_path, keycloak):
     while not server.started:
         assert thread.is_alive() and time.monotonic() < deadline
         time.sleep(0.05)
+    asyncio.run(define_tag(tmp_path / "catalog.db", keycloak.sub))
     port = server.servers[0].sockets[0].getsockname()[1]
     yield f"http://127.0.0.1:{port}"
     server.should_exit = True
     thread.join(10)
 
 
-@pytest.mark.asyncio
-async def test_scan_outlives_its_tokens(tmp_path, keycloak, tiled_uri, monkeypatch):
+def test_scan_outlives_its_tokens(tmp_path, keycloak, tiled_uri, monkeypatch):
     from splash_tiled.frame_upload import QueueCallback
     from tests.frame_upload.test_frame_upload import FRAMES, documents, write_file
 
@@ -242,15 +255,17 @@ async def test_scan_outlives_its_tokens(tmp_path, keycloak, tiled_uri, monkeypat
     client = from_uri(tiled_uri, auth=auth)
     callback = QueueCallback(tmp_path / "queue.db")
     docs = list(documents([write_file(tmp_path / "scan.h5", FRAMES)]))
+    docs[0][1]["esaf_tag"] = ESAF_TAG
     for doc in docs:
         callback(*doc)
     queue = DocumentQueue(tmp_path / "queue.db")
-    uploader = Uploader(queue, client)
+    uploader = Uploader(queue, client, access_tags_field="esaf_tag")
     while (item := queue.next_pending()) is not None:
         if item.name == "event":
             time.sleep(1.1)
-        assert await uploader.step()
+        assert uploader.step()
     assert queue.failed() == []
     assert keycloak.issued >= 5
     image = client[docs[0][1]["uid"]]["primary"]["image"]
     np.testing.assert_array_equal(image.read(), FRAMES)
+    assert list(image.item["attributes"]["access_tags"]) == [ESAF_TAG]
