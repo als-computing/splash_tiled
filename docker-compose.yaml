@@ -1,4 +1,7 @@
 x-catalog-uri: &catalog-uri "postgresql://${POSTGRES_USER:-tiled}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-catalog}"
+# tiled's authentication database (logins, API keys). update-tiled reads it
+# to compile a 'user:<id>' tag per principal. Created by postgres/initdb.
+x-authn-uri: &authn-uri "postgresql://${POSTGRES_USER:-tiled}:${POSTGRES_PASSWORD}@postgres:5432/authn"
 
 services:
   postgres:
@@ -11,6 +14,7 @@ services:
       - "127.0.0.1:5432:5432"  # host access for update-tiled / psql; localhost only
     volumes:
       - postgres-data:/var/lib/postgresql/data
+      - ./postgres/initdb:/docker-entrypoint-initdb.d:ro,Z
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
@@ -29,6 +33,10 @@ services:
       - .env
     environment:
       TILED_CATALOG_URI: *catalog-uri
+      TILED_AUTHN_URI: *authn-uri
+      # update-tiled reads the catalog, authn database, provider and scopes
+      # from the same config the server uses.
+      TILED_CONFIG: /tiled_deploy/config
     depends_on:
       postgres:
         condition: service_healthy
@@ -69,9 +77,12 @@ services:
   #     BEAMLINES: "12.3.2,9.3.2,7.0.2"
   #     USER_OFFICE_DB: /app/data/user_office.db
   #     TILED_CATALOG_URI: *catalog-uri
+  #     TILED_AUTHN_URI: *authn-uri
+  #     TILED_CONFIG: /tiled_deploy/config
   #     TAGS_TEMPLATE: /app/src/splash_tiled/access_control/tag_definitions_stub.yaml
   #   volumes:
   #     - ./data:/app/data:rw,Z
+  #     - ./tiled_config/config.yaml:/tiled_deploy/config/config.yaml:ro
   #   depends_on:
   #     - tiled
   #     - postgres
@@ -90,12 +101,17 @@ services:
     entrypoint: ["access"]
     environment:
       TILED_CATALOG_URI: *catalog-uri
+      TILED_AUTHN_URI: *authn-uri
+      # update-tiled reads the catalog, authn database, provider and scopes
+      # from the same config the server uses.
+      TILED_CONFIG: /tiled_deploy/config
     depends_on:
       postgres:
         condition: service_healthy
     volumes:
       - ./tags:/app/tags:rw,Z
       - ./data:/app/data:rw,Z
+      - ./tiled_config/config.yaml:/tiled_deploy/config/config.yaml:ro
     profiles:
       - access
     restart: "no"

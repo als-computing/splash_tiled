@@ -13,6 +13,8 @@ retained with their grants revoked instead of deleted. Remove it once tiled
 batches these statements itself.
 """
 
+import logging
+import time
 import warnings
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -28,6 +30,8 @@ from tiled.access_control.access_tags import (
     _upsert,
 )
 from tiled.catalog import orm
+
+logger = logging.getLogger(__name__)
 
 # Rows per statement. The widest statement binds 3 parameters per row, so
 # this stays far below both drivers' limits.
@@ -55,6 +59,7 @@ async def update_access_tags_tables(engine, tags, owners, public_tags):
     all_tags = {name: (name in public_tags) for name in (*tags, *owners)}
     all_users = {user for users in tags.values() for user in users}
     all_users.update(user for users in owners.values() for user in users)
+    start = time.monotonic()
 
     async with engine.begin() as connection:
         if engine.dialect.name == "postgresql":
@@ -187,7 +192,12 @@ async def update_access_tags_tables(engine, tags, owners, public_tags):
             )
         }
 
-        for batch in _batches(tags_users_scopes - existing_tags_users_scopes):
+        grants_added = tags_users_scopes - existing_tags_users_scopes
+        grants_removed = existing_tags_users_scopes - tags_users_scopes
+        owners_added = tag_owners - existing_tag_owners
+        owners_removed = existing_tag_owners - tag_owners
+
+        for batch in _batches(grants_added):
             await connection.execute(
                 insert(access_grants_table),
                 [
@@ -195,7 +205,7 @@ async def update_access_tags_tables(engine, tags, owners, public_tags):
                     for tag_id, user_id, scope in batch
                 ],
             )
-        for batch in _batches(existing_tags_users_scopes - tags_users_scopes):
+        for batch in _batches(grants_removed):
             await connection.execute(
                 delete(access_grants_table).where(
                     tuple_(
@@ -205,7 +215,7 @@ async def update_access_tags_tables(engine, tags, owners, public_tags):
                     ).in_(batch)
                 )
             )
-        for batch in _batches(tag_owners - existing_tag_owners):
+        for batch in _batches(owners_added):
             await connection.execute(
                 insert(tag_owners_table),
                 [
@@ -213,7 +223,7 @@ async def update_access_tags_tables(engine, tags, owners, public_tags):
                     for tag_id, user_id in batch
                 ],
             )
-        for batch in _batches(existing_tag_owners - tag_owners):
+        for batch in _batches(owners_removed):
             await connection.execute(
                 delete(tag_owners_table).where(
                     tuple_(
@@ -221,6 +231,23 @@ async def update_access_tags_tables(engine, tags, owners, public_tags):
                     ).in_(batch)
                 )
             )
+
+    logger.info(
+        "Wrote access tables in %.1fs: %d tags (%d deleted, %d retained), "
+        "%d principals (%d deleted), grants +%d/-%d (%d total), "
+        "owners +%d/-%d",
+        time.monotonic() - start,
+        len(all_tags),
+        len(deleted_tag_ids),
+        len(retained_tag_ids),
+        len(all_users),
+        len(stale_user_ids),
+        len(grants_added),
+        len(grants_removed),
+        len(tags_users_scopes),
+        len(owners_added),
+        len(owners_removed),
+    )
 
 
 @contextmanager

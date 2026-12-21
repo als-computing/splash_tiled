@@ -21,8 +21,9 @@ User Office APIs ──fetch──▶ user_office.db ──update──▶ Tiled
 
 1. **fetch** pulls ESAFs, proposals and beamline staff into `user_office.db`.
 2. **update** generates tag definitions from `user_office.db` plus the static
-   template, resolves every group to ORCIDs, and upserts the result into the
-   catalog's access tag tables in a single transaction.
+   template, resolves every group to ORCIDs, and loads a principal tag for
+   every user in Tiled's authentication database. It then upserts the result
+   into the catalog's access tag tables in a single transaction.
 
 Both steps are implemented in
 [`update_tiled.py`](src/splash_tiled/access_control/update_tiled.py).
@@ -130,6 +131,18 @@ the User Office beamline staff endpoint:
 Staff tags can be applied directly to a node, for example for commissioning data
 with no ESAF.
 
+### Principal tags
+
+Every user who has logged in to Tiled through the `local` provider gets a
+`user:<id>` tag (e.g. `user:bob`) granting that user their role's scopes.
+Tagging a node `user:bob` shares it with bob alone. Service principals get
+`service:<uuid>` tags.
+
+They are read from Tiled's authentication database (`TILED_AUTHN_URI`) on
+every update. A user who has never logged in has no principal yet, so no tag
+until the next update after their first login. If the database cannot be
+read, Tiled warns and compiles the other tags without them.
+
 ### Static / administrative tags
 
 Tags such as `data_admin` are defined in
@@ -168,19 +181,29 @@ node tagged with SB-01482-001-processed
 
 ```bash
 update-tiled fetch  --all --user-office-db data/user_office.db
-update-tiled update --user-office-db data/user_office.db --catalog-uri data/catalog.db
-update-tiled sync   --all --user-office-db data/user_office.db --catalog-uri data/catalog.db
+update-tiled update --user-office-db data/user_office.db --tiled-config tiled_config/config.yaml
+update-tiled sync   --all --user-office-db data/user_office.db --tiled-config tiled_config/config.yaml
 ```
 
-- `--catalog-uri` takes a SQLite path or a `postgresql://` URI.
+- The Tiled settings are read from the server's own config (`--tiled-config`,
+  or `TILED_CONFIG`; a file or a directory), with `${VAR}` expanded as Tiled
+  does. Each can be overridden by an option:
+
+  | Setting | Config key | Option |
+  |---|---|---|
+  | Catalog database | `catalog.uri` | `--catalog-uri` |
+  | Authentication database (read only) | `database.uri` | `--authn-uri` |
+  | Provider for `user:<id>` tags | `access_control.args.provider` | `--provider` |
+  | Scopes | `access_control.args.scopes` | — (all Tiled scopes if unset) |
+
+- The catalog, authn database and provider are required. If one is neither
+  passed nor in the config, or its `${VAR}` is unset, the command errors out.
 - `fetch` and `sync` take `--beamline <bl>` (repeatable) or `--all`.
 - `sync` leaves the catalog untouched if the fetch fails.
 - `update` refuses to run if `user_office.db` does not exist. An empty
   database would delete every generated tag.
 - `--generated-yaml <path>` also dumps the generated definitions to YAML,
   for debugging. Nothing is written by default.
-- `--authn-uri` with `--provider` also compiles `user:<id>` principal tags from
-  Tiled's authentication database.
 
 Tiled reads tags from the catalog on every request, so changes take effect
 without a server restart.
@@ -204,8 +227,9 @@ access query tags [<orcid>] [--like '%-raw']
 
 - The `user_office.db` path defaults to `tags/user_office.db`
   (`--esaf-db` / `--db-path`, or `USER_OFFICE_DB`).
-- `compile tiled`, `compile all` and `query tags` need the catalog
-  (`--catalog-uri`, or `TILED_CATALOG_URI`).
+- `compile tiled` and `compile all` read the Tiled settings like
+  `update-tiled` (`--tiled-config` or `TILED_CONFIG`, with the same overrides).
+- `query tags` needs the catalog (`--catalog-uri`, or `TILED_CATALOG_URI`).
 - `query tags <orcid>` lists that user's tags, scopes and ownership.
 - Without an ORCID, `query tags` lists every tag with all granted scopes and
   its owner count.
@@ -215,10 +239,23 @@ access query tags [<orcid>] [--like '%-raw']
 The `access-ctl` service in `docker-compose.yaml` has `profiles: [access]`, so it
 never starts automatically. Run it on demand:
 
+Compose mounts `tiled_config/config.yaml` and sets `TILED_CONFIG`, plus the
+`TILED_CATALOG_URI` and `TILED_AUTHN_URI` the config refers to (the `catalog`
+and `authn` databases in the `postgres` service):
+
 ```bash
-docker compose run --rm -e TILED_CATALOG_URI=/app/data/catalog.db access-ctl compile all
-docker compose run --rm access-ctl query beamline-members 12.3.2
-docker compose run --rm -e TILED_CATALOG_URI=/app/data/catalog.db access-ctl query tags 0000-0002-3979-8844
+podman-compose run --rm access-ctl compile all
+podman-compose run --rm access-ctl query beamline-members 12.3.2
+podman-compose run --rm access-ctl query tags 0000-0002-3979-8844
+```
+
+The `authn` database is created by
+[`postgres/initdb/10-create-authn-db.sh`](postgres/initdb/10-create-authn-db.sh)
+when the `postgres-data` volume is first initialized. On an existing volume,
+create it once by hand:
+
+```bash
+podman-compose exec postgres createdb -U tiled authn
 ```
 
 ### Scheduled sync (`access-worker`)
@@ -233,7 +270,7 @@ logged and retried on the next schedule.
 | `SYNC_CRON` | — | Cron expression for automatic sync (required) |
 | `BEAMLINES` | `all` | Comma-separated beamline list, or `all` |
 | `USER_OFFICE_DB` | `/app/data/user_office.db` | User Office SQLite database |
-| `TILED_CATALOG_URI` | `/app/data/catalog.db` | Tiled catalog database (path or URI) |
+| `TILED_CONFIG` | — | Tiled server config: catalog, authn database, provider, scopes (required) |
 | `TAGS_TEMPLATE` | `/app/src/.../tag_definitions_stub.yaml` | Static tag definitions template |
 | `GENERATED_TAGS_YAML` | unset | Debugging: also dump the generated definitions to this YAML file |
 | `API_URL` | ESAF API | ESAF API base URL |

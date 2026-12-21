@@ -12,6 +12,12 @@ authentication:
       - provider: local
         id: alice
 
+# Persist principals (and so 'user:<id>' tags) across restarts. Must be a
+# separate database from the catalog; update-tiled reads it (TILED_AUTHN_URI).
+database:
+  uri: ${TILED_AUTHN_URI}
+  init_if_not_exists: true
+
 
 access_control:
   access_policy: "tiled.access_control.access_policies:TagBasedAccessPolicy"
