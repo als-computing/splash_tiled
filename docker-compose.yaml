@@ -92,12 +92,10 @@ services:
     build:
       context: .
       dockerfile: Containerfile
-      security_opt:
-        - label=disable
-    userns_mode: keep-id
-    user: "${UID:-1000}:${GID:-1000}"
     security_opt:
       - label=disable
+    userns_mode: keep-id
+    user: "${UID:-1000}:${GID:-1000}"
     entrypoint: ["access"]
     environment:
       TILED_CATALOG_URI: *catalog-uri

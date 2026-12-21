@@ -36,7 +36,20 @@ tiled-all = [
 bl733 = [
   "fabio",
 ]
+frame-upload = [
+  "bluesky-tiled-plugins>=2.0.16,<3",
+  "h5py",
+  "hdf5plugin",
+  "opentelemetry-api",
+  "opentelemetry-exporter-otlp-proto-http",
+  # 0.65b0 is the first that can instrument httpx2, which the Tiled client uses.
+  "opentelemetry-instrumentation-httpx>=0.65b0",
+  "opentelemetry-sdk",
+  "pyzmq",
+]
 dev = [
+  "splash_tiled[frame-upload]",
+  "bluesky",
   "flake8",
   "black",
   "isort",
@@ -62,6 +75,7 @@ als-hub = "splash_tiled.access_control.user_office:main"
 update-tiled = "splash_tiled.access_control.update_tiled:main"
 access-query = "splash_tiled.access_control.inspect:main"
 access = "splash_tiled.access_control.cli:main"
+frame-uploader = "splash_tiled.frame_upload.uploader:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
